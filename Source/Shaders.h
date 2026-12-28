@@ -72,7 +72,8 @@ HRESULT GetShaderConvertColor(
 	const bool blendDeinterlace,
 	const bool bSdrToneMapping,
 	ID3DBlob** ppCode,
-	const bool bShaderModel5 = false);   // the chroma's polar kernels gather their texels
+	const bool bShaderModel5 = false,    // the chroma's polar kernels gather their texels
+	const bool bLinearSaturation = false);
 
 // A compute shader that rebuilds the chroma the same way and writes the picture as
 // packed 4:4:4 -- AYUV for an 8-bit source, Y410 above -- so that the D3D11 video

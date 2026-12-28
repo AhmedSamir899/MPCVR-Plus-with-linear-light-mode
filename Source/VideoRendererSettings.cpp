@@ -104,6 +104,7 @@ static constexpr SettingRow kSettings[] = {
 	ROW_BOOL("HideLogo", bHideLogo),
 	ROW_INT("LogoMargin", iLogoMargin, LOGO_MARGIN_DEF, LOGO_MARGIN_MIN, LOGO_MARGIN_MAX),
 	ROW_INT("ChromaUpsampling", iChromaScaling, CHROMA_EwaLanczosSharp, 0, CHROMA_COUNT - 1),
+	ROW_INT("SaturationMode", iSaturationMode, SATMODE_Legacy, 0, SATMODE_COUNT - 1),
 	ROW_INT("Upscaling", iUpscaling, UPSCALE_Jinc2, 0, UPSCALE_COUNT - 1),
 	ROW_INT("Downscaling", iDownscaling, DOWNSCALE_Spline36, 0, DOWNSCALE_COUNT - 1),
 	ROW_BOOL("InterpolateAt50pct", bInterpolateAt50pct),

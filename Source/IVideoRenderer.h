@@ -81,6 +81,12 @@ enum :int {
 };
 
 enum :int {
+	SATMODE_Legacy = 0,  // saturation scales U/V in the Y'CbCr -> RGB matrix (gamma domain)
+	SATMODE_LinearLight, // saturation scales chrominance around linear-light luminance
+	SATMODE_COUNT
+};
+
+enum :int {
 	DOWNSCALE_Box = 0,
 	DOWNSCALE_Bilinear,
 	DOWNSCALE_Hamming,
@@ -570,6 +576,9 @@ struct Settings_t {
 	// to CLEAN_LEVEL_MAX.
 	int  iCleanGrain;
 
+	// Saturation mode: SATMODE_* (linear-light mode uses the shader video processor when saturation != 1.0).
+	int  iSaturationMode;
+
 	Settings_t() {
 		SetDefault();
 	}
@@ -693,6 +702,7 @@ struct Settings_t {
 		iMotionNR                       = MOTION_VEC_Auto;
 		iMotionDlaa                     = MOTION_VEC_Auto;
 		iCleanGrain                     = 0;
+		iSaturationMode                 = SATMODE_Legacy;
 	}
 };
 

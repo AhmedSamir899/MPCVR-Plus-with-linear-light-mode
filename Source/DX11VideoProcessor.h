@@ -934,6 +934,26 @@ private:
 	// constants. Returns whether the number of post-scale steps changed.
 	bool UpdateSharpenShader();
 	void SetShaderConvertColorParams();
+	bool m_bShaderVPWanted = false; // whether the last InitMediaType() asked for the shader video processor
+	bool IsHdrEncodedOutput() const {
+		const bool passthrough = m_bHdrPassthroughSupport && (m_bHdrPassthrough || m_bHdrLocalToneMapping);
+		const bool sdrOut = m_bConvertToSdr && !passthrough;
+		const auto tf = m_srcExFmt.VideoTransferFunction;
+		return !sdrOut && (tf == MFVideoTransFunc_2084
+			|| m_Dovi.bValid
+			|| (tf == MFVideoTransFunc_HLG && (passthrough || m_srcExFmt.VideoPrimaries != MFVideoPrimaries_BT2020)));
+	}
+	bool NeedsShaderVPForSaturation() const {
+		if (IsHdrEncodedOutput()) {
+			return false;
+		}
+		const bool passthrough = m_bHdrPassthroughSupport && (m_bHdrPassthrough || m_bHdrLocalToneMapping);
+		// RTX Video HDR exists only on Nvidia D3D11 VP, keep it and let the driver apply the saturation
+		const bool rtxVideoHdr = m_bVPRTXVideoHDR && passthrough && m_VendorId == PCIV_NVIDIA && m_iTexFormat != TEXFMT_8INT && !SourceIsHDR();
+		// at default saturation the linear-light mode changes nothing
+		return m_iSaturationMode == SATMODE_LinearLight && !rtxVideoHdr
+			&& fabs(DXVA2FixedToFloat(m_DXVA2ProcAmpValues.Saturation) - 1.0f) > 1e-4f;
+	}
 	float GetSdrToneMappingPeak() const;
 	bool HdrMeasureSupported() const;
 	HRESULT InitHdrMeasure();

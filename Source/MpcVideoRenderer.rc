@@ -165,6 +165,9 @@ BEGIN
     COMBOBOX        IDC_COMBO5,58,30,170,140,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     CONTROL         "Use this method instead of the video processor's chroma upsampling",IDC_CHECK27,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,14,50,300,10
     LTEXT           "Not with Video Super Resolution, which needs 4:2:0 or 4:2:2 colour.",IDC_STATIC,22,66,424,20
+    GROUPBOX        "Saturation",IDC_CARD_SAT,7,100,446,42
+    LTEXT           "Mode",IDC_STATIC_SAT,14,116,40,8
+    COMBOBOX        IDC_COMBO_SAT,58,114,170,60,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
 END
 
 IDD_SECTION_SCALING DIALOGEX 0, 0, 460, 180

@@ -1064,7 +1064,8 @@ HRESULT GetShaderConvertColor(
 	const bool blendDeinterlace,
 	const bool bSdrToneMapping,
 	ID3DBlob** ppCode,
-	const bool bShaderModel5)
+	const bool bShaderModel5,
+	const bool bLinearSaturation)
 {
 	DLog(L"GetShaderConvertColor() started for {} {}x{} extfmt:{:#010x} chroma:{}", fmtParams.str, texW, texH, exFmt.value, chromaScaling);
 
@@ -1140,8 +1141,10 @@ HRESULT GetShaderConvertColor(
 			"float3 cm_r;\n" // NB: sizeof(float3) == sizeof(float4)
 			"float3 cm_g;\n"
 			"float3 cm_b;\n"
-			"float3 cm_c;\n"
+			"float4 cm_c4;\n" // cm_c4.a is the linear-light saturation
 			"};\n"
+			"#define cm_c cm_c4.xyz\n"
+			"#define cm_s cm_c4.a\n" // .a, not .w: "w" is a macro in this code
 		);
 		if (bConvertHDRtoSDR) {
 			code.append(
@@ -1157,7 +1160,9 @@ HRESULT GetShaderConvertColor(
 			"float3 cm_r : register(c0);\n"
 			"float3 cm_g : register(c1);\n"
 			"float3 cm_b : register(c2);\n"
-			"float3 cm_c : register(c3);\n"
+			"float4 cm_c4 : register(c3);\n" // cm_c4.a is the linear-light saturation
+			"#define cm_c cm_c4.xyz\n"
+			"#define cm_s cm_c4.a\n" // .a, not .w: "w" is a macro in this code
 		);
 		if (bConvertHDRtoSDR) {
 			code.append(
@@ -1277,6 +1282,23 @@ HRESULT GetShaderConvertColor(
 		}
 	}
 
+	if (bLinearSaturation) {
+		// Saturation in linear light: the chrominance (RGB - Y, Y = linear luminance) is scaled and
+		// the linear luminance is left untouched. A channel that would go below 0 is handled by pulling
+		// the colour toward the gray of the same luminance, which keeps the hue. A channel above 1 is
+		// simply clipped: pulling toward gray there amplifies small differences near white into noise.
+		code.append(
+			"float3 SaturateLinear(float3 lin, float s, float3 lumaW)\n"
+			"{\n"
+			"    float Y = dot(lin, lumaW);\n"
+			"    float3 o = Y + s * (lin - Y);\n"
+			"    float mn = min(o.r, min(o.g, o.b));\n"
+			"    float t = (mn < 0.0) ? Y / max(Y - mn, 1e-6) : 1.0;\n"
+			"    return saturate(Y + t * (o - Y));\n"
+			"}\n"
+		);
+	}
+
 	ShaderGetPixels(bDX11, fmtParams, exFmt.VideoChromaSubsampling, chromaScaling, blendDeinterlace, DXGI_FORMAT_UNKNOWN, bShaderModel5, code);
 
 	if (pDoviMetadata) {
@@ -1387,11 +1409,31 @@ HRESULT GetShaderConvertColor(
 		}
 	}
 
+	// Linear-light saturation. The luma weights are those of BT.709: the values are sent to the display as BT.709
+	// (after the gamut conversion above, when there is one), so these weights give the luminance that is shown.
+	// Not applied to HDR that stays PQ/HLG encoded (passthrough) and to Dolby Vision that is not converted to SDR.
+	const bool bHdrEncoded = (exFmt.VideoTransferFunction == MFVideoTransFunc_2084 || exFmt.VideoTransferFunction == MFVideoTransFunc_HLG);
+
 	if (isLinear) {
 		// Linear to sRGB
+		code.append("color = saturate(color);\n");
+		if (bLinearSaturation) {
+			code.append(
+				"if (cm_s != 1.0) {\n"
+				"    color.rgb = SaturateLinear(color.rgb, cm_s, float3(0.2126, 0.7152, 0.0722));\n"
+				"}\n"
+			);
+		}
+		code.append("color = pow(color, 1.0/2.2);\n");
+	}
+	else if (bLinearSaturation && !pDoviMetadata && !bConvertHLGtoPQ && !bHdrEncoded) {
+		// SDR that stays gamma encoded: 2.2 is what this renderer already assumes for SDR content above
 		code.append(
-			"color = saturate(color);\n"
-			"color = pow(color, 1.0/2.2);\n"
+			"if (cm_s != 1.0) {\n"
+			"    float3 lin = pow(saturate(color.rgb), 2.2);\n"
+			"    lin = SaturateLinear(lin, cm_s, float3(0.2126, 0.7152, 0.0722));\n"
+			"    color.rgb = pow(lin, 1.0/2.2);\n"
+			"}\n"
 		);
 	}
 

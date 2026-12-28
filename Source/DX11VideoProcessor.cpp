@@ -458,6 +458,7 @@ CDX11VideoProcessor::CDX11VideoProcessor(CMpcVideoRenderer* pFilter, const Setti
 	m_bHideLogo            = config.bHideLogo;
 	m_iLogoMargin          = config.iLogoMargin;
 	m_iChromaScaling       = config.iChromaScaling;
+	m_iSaturationMode      = config.iSaturationMode;
 	m_iUpscaling           = config.iUpscaling;
 	m_bUpscalingSmall      = config.bUpscalingSmall;
 	m_iUpscalingSmall      = config.iUpscalingSmall;
@@ -1033,6 +1034,10 @@ HRESULT CDX11VideoProcessor::CreatePShaderFromResource(ID3D11PixelShader** ppPix
 void CDX11VideoProcessor::SetShaderConvertColorParams()
 {
 	mp_cmat cmatrix;
+	// HDR that stays PQ/HLG encoded is not handled by the linear-light shader code, so there the
+	// saturation stays in the matrix. Must match the conditions in GetShaderConvertColor().
+	const bool shaderSat = m_iSaturationMode == SATMODE_LinearLight && !IsHdrEncodedOutput();
+	float linearSaturation = shaderSat ? DXVA2FixedToFloat(m_DXVA2ProcAmpValues.Saturation) : 1.0f;
 
 	if (m_Dovi.bValid) {
 		const float brightness = DXVA2FixedToFloat(m_DXVA2ProcAmpValues.Brightness) / 255;
@@ -1060,6 +1065,10 @@ void CDX11VideoProcessor::SetShaderConvertColorParams()
 		csp_params.contrast   = DXVA2FixedToFloat(m_DXVA2ProcAmpValues.Contrast);
 		csp_params.hue        = DXVA2FixedToFloat(m_DXVA2ProcAmpValues.Hue) / 180 * acos(-1);
 		csp_params.saturation = DXVA2FixedToFloat(m_DXVA2ProcAmpValues.Saturation);
+		if (shaderSat) {
+			// applied in the shader in linear light instead of in the YUV->RGB matrix
+			csp_params.saturation = 1.0f;
+		}
 		csp_params.gray       = m_srcParams.CSType == CS_GRAY;
 
 		csp_params.input_bits = csp_params.texture_bits = m_srcParams.CDepth;
@@ -1070,14 +1079,15 @@ void CDX11VideoProcessor::SetShaderConvertColorParams()
 			m_srcParams.CSType == CS_YUV ||
 			m_srcParams.cformat == CF_GBRP8 || m_srcParams.cformat == CF_GBRP10 || m_srcParams.cformat == CF_GBRP16 ||
 			csp_params.gray ||
-			fabs(csp_params.brightness) > 1e-4f || fabs(csp_params.contrast - 1.0f) > 1e-4f;
+			fabs(csp_params.brightness) > 1e-4f || fabs(csp_params.contrast - 1.0f) > 1e-4f ||
+			fabs(linearSaturation - 1.0f) > 1e-4f;
 	}
 
 	PS_COLOR_TRANSFORM cbuffer = {
 		{cmatrix.m[0][0], cmatrix.m[0][1], cmatrix.m[0][2], 0},
 		{cmatrix.m[1][0], cmatrix.m[1][1], cmatrix.m[1][2], 0},
 		{cmatrix.m[2][0], cmatrix.m[2][1], cmatrix.m[2][2], 0},
-		{cmatrix.c[0],    cmatrix.c[1],    cmatrix.c[2],    0},
+		{cmatrix.c[0],    cmatrix.c[1],    cmatrix.c[2],    linearSaturation},
 	};
 
 	if (m_srcParams.cformat == CF_GBRP8 || m_srcParams.cformat == CF_GBRP10 || m_srcParams.cformat == CF_GBRP16) {
@@ -2578,6 +2588,15 @@ BOOL CDX11VideoProcessor::InitMediaType(const CMediaType* pmt)
 	}
 
 	m_srcVideoTransferFunction = m_srcExFmt.VideoTransferFunction;
+
+	m_bShaderVPWanted = NeedsShaderVPForSaturation();
+	if (FmtParams.VP11Format != DXGI_FORMAT_UNKNOWN && FmtParams.DX11Format != DXGI_FORMAT_UNKNOWN && m_bShaderVPWanted) {
+		// D3D11 VP applies saturation in the driver; use the shader video processor for linear-light saturation.
+		// Evaluated after HandleHDRToggle() so HDR staying PQ/HLG encoded keeps D3D11VP active.
+		FmtParams.VP11Format = DXGI_FORMAT_UNKNOWN;
+		m_bChromaReplacedVP = false;
+		m_bCleanVP = false;
+	}
 
 	HRESULT hr = E_NOT_VALID_STATE;
 
@@ -4130,12 +4149,13 @@ HRESULT CDX11VideoProcessor::UpdateConvertColorShader()
 	const int chromaScaling = ChromaScalingForShader();
 	const bool bShaderModel5 = m_pDevice->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_0;
 
+	const bool bLinearSat = m_iSaturationMode == SATMODE_LinearLight;
 	HRESULT hr = GetShaderConvertColor(true,
 		m_srcWidth,
 		m_TexSrcVideo.desc.Width, m_TexSrcVideo.desc.Height,
 		m_srcRect, m_srcParams, m_srcExFmt, pDOVIMetadata,
 		chromaScaling, convertType, false, m_bSdrToneMapping,
-		&pShaderCode, bShaderModel5);
+		&pShaderCode, bShaderModel5, bLinearSat);
 	if (S_OK == hr) {
 		hr = m_pDevice->CreatePixelShader(pShaderCode->GetBufferPointer(), pShaderCode->GetBufferSize(), nullptr, &m_pPSConvertColor);
 		pShaderCode->Release();
@@ -4147,7 +4167,7 @@ HRESULT CDX11VideoProcessor::UpdateConvertColorShader()
 			m_TexSrcVideo.desc.Width, m_TexSrcVideo.desc.Height,
 			m_srcRect, m_srcParams, m_srcExFmt, pDOVIMetadata,
 			chromaScaling, convertType, true, m_bSdrToneMapping,
-			&pShaderCode, bShaderModel5);
+			&pShaderCode, bShaderModel5, bLinearSat);
 		if (S_OK == hr) {
 			hr = m_pDevice->CreatePixelShader(pShaderCode->GetBufferPointer(), pShaderCode->GetBufferSize(), nullptr, &m_pPSConvertColorDeint);
 			pShaderCode->Release();
@@ -5345,6 +5365,13 @@ void CDX11VideoProcessor::Configure(const Settings_t& config)
 		}
 	}
 
+	if (config.iSaturationMode != m_iSaturationMode) {
+		m_iSaturationMode = config.iSaturationMode;
+		if (m_srcParams.cformat != CF_NONE && (m_Dovi.bValid || !m_D3D11VP.IsReady())) {
+			changeConvertShader = true;
+		}
+	}
+
 	if (config.iChromaScaling != m_iChromaScaling) {
 		m_iChromaScaling = config.iChromaScaling;
 		m_bMpvChromaFailed = false;
@@ -5520,6 +5547,8 @@ void CDX11VideoProcessor::Configure(const Settings_t& config)
 
 	if (m_Dovi.bValid) {
 		changeVP = false;
+	} else if (m_srcParams.cformat != CF_NONE && NeedsShaderVPForSaturation() != m_bShaderVPWanted) {
+		changeVP = true;
 	}
 	// Super Resolution turned on or off can change what the processor has to write, which
 	// is only chosen as it is made (VPSuperResOutputsEightBits).
@@ -5601,6 +5630,7 @@ void CDX11VideoProcessor::Configure(const Settings_t& config)
 			}
 		} else {
 			UpdateConvertColorShader();
+			SetShaderConvertColorParams();
 		}
 	}
 
@@ -6090,7 +6120,10 @@ STDMETHODIMP CDX11VideoProcessor::SetProcAmpValues(DWORD dwFlags, DXVA2_ProcAmpV
 
 		m_D3D11VP.SetProcAmpValues(&m_DXVA2ProcAmpValues);
 
-		if (!m_D3D11VP.IsReady()) {
+		if (!m_Dovi.bValid && NeedsShaderVPForSaturation() != m_bShaderVPWanted) {
+			InitMediaType(&m_pFilter->m_inputMT); // switch between the D3D11 VP and the shader video processor
+		}
+		else if (!m_D3D11VP.IsReady()) {
 			SetShaderConvertColorParams();
 		}
 	}

@@ -223,6 +223,7 @@ static constexpr List g_lists[] = {
 	{ IDC_COMBO3,          INT_FIELD(iDownscaling),            false, false },
 	{ IDC_COMBO16,         INT_FIELD(iUpscalingSmall),         false, false },
 	{ IDC_COMBO5,          INT_FIELD(iChromaScaling),          false, false },
+	{ IDC_COMBO_SAT,       INT_FIELD(iSaturationMode),         false, false },
 	{ IDC_COMBO11,         INT_FIELD(iDlssNRStyle),            false, false },
 	{ IDC_COMBO12,         INT_FIELD(iDlssNRPreset),           false, false },
 	{ IDC_COMBO13,         INT_FIELD(iDlssNRToggleKey),        false, false },
@@ -407,6 +408,11 @@ static const struct { int id; const wchar_t* text; } g_hints[] = {
 		"Best first, as measured on film. EWA Lanczos Sharp, the default, is recommended; RAVU-zoom is "
 		"the best on animation.\n"
 		"On 4:2:2 video or with Direct3D 9, Catmull-Rom replaces all but Bilinear and Nearest-neighbor." },
+	{ IDC_COMBO_SAT,
+		L"Applies to the saturation control of the player.\n"
+		"Legacy scales U/V in the Y'CbCr matrix (gamma domain).\n"
+		"Linear light keeps luminance, except where a channel clips at white; out-of-range colours are pulled toward gray.\n"
+		"Linear light mode uses the shader video processor when saturation is changed from default." },
 	{ IDC_CHECK27,
 		L"The shaders rebuild the colour with the method above, and the video processor does the rest "
 		"as usual. Better colour detail, most visible on 10-bit video.\n"
@@ -956,6 +962,9 @@ void CVRSettingsPPage::FillCombos()
 	Combo_AddData(Item(IDC_COMBO5), L"FSRCNNX 8 AR",       CHROMA_FSRCNNX8AR);
 	Combo_AddData(Item(IDC_COMBO5), L"Bilinear",           CHROMA_Bilinear);
 	Combo_AddData(Item(IDC_COMBO5), L"Nearest-neighbor",   CHROMA_Nearest);
+
+	Combo_AddData(Item(IDC_COMBO_SAT), L"Legacy (Y'CbCr)", SATMODE_Legacy);
+	Combo_AddData(Item(IDC_COMBO_SAT), L"Linear light",     SATMODE_LinearLight);
 
 	// The same list twice: the method, and the one that stands in for it on small
 	// enlargements.
