@@ -13,7 +13,6 @@
 //   on screen    the renderer's line of that name: what DXGI saw of a picture, and
 //                how many were repeated, dropped or late once the film had settled
 //   skipped      pictures the renderer dropped while measuring
-//   late         pictures render ahead held that were ready only after their time
 //
 // Then it pauses, runs and stops the graph, and fails if a state change takes more
 // than a second: a held picture must never block the player.
@@ -127,6 +126,7 @@ static bool g_bChroma444 = false;      // this run feeds AYUV, the reference
 // --clean: the same machinery, the 4:2:0 picture's planes coded as MPEG-2 intra blocks at
 // this quantiser_scale_code first, and each run asking for its own artifact removal.
 static bool g_bClean = false;
+static bool g_bRotate = false;    // --rotate: that picture turned, through each path that turns one
 // --sharpencal --file <film>: each sharpening method at a run of strengths, set through
 // MPCVR_SHARPEN_STRENGTH, the displayed picture's mean luma gradient against the same
 // picture unsharpened, and the strength that gives each level's gain (+4, +8, +13, +20 and
@@ -162,7 +162,7 @@ static int g_filmSdrTm = -1;      // --sdrtm 0 Fixed, 1 Metadata, 2 Measured
 static int g_filmToSdr = -1;      // --tosdr 0|1
 static int g_filmPreferDovi = -1; // --prefdovi 0|1
 static int g_filmCadence = -1;    // --cadence 0..2: where the cadence slips go (CADENCE_SLIPS_*)
-static int g_filmFrameGen = -1;   // --framegen 0..7: the frame generation (FRAMEGEN_*; 5 RIFE, 6 OccFGv2, 7 OccFGv2 + RIFE)
+static int g_filmFrameGen = -1;   // --framegen 0..9: the frame generation (FRAMEGEN_*; 5 RIFE, 8 OccFGv3, 9 OccFGv3 + RIFE)
 static int g_filmFrameGenTarget = 0; // --fgtarget N: at N pictures a second, the screen put in that rate; 0, its own; 2 to 4, the film's so many times over
 static int g_filmFrameGenTargetTo = -1; // --fgtargetto N: and changed to N three seconds in, as Apply does
 static int g_filmFrameGenTo = -1;       // --framegento N: or the frame generation itself
@@ -209,6 +209,7 @@ static int g_hz = 0;                   // --hz N: put the screen at N Hz for the
 static int g_playerHz = 0;             // --playerhz N: ask for N Hz as a player does, the graph built
 static bool g_bJolt = false;           // --jolt: change a setting while it plays, and watch the queue
 static bool g_bPresetKeys = false;     // --presets: save two, recall each by its key while it plays
+static bool g_bStatsKey = false;       // --statskey: Ctrl+J, which the filter takes where the player has none
 static bool g_bRewindow = false;       // --rewindow: have the video window made again, from another thread and from this one
 // --letterbox: the picture keeps its shape in the window, with bars, as a player shows it,
 // where otherwise it is stretched to the window: a picture enlarged to its size is then
@@ -880,7 +881,8 @@ static std::wstring StatsLine(const std::wstring& text, const wchar_t* label)
 // A line of the statistics' pipeline, by the step's name and whatever number it was
 // given ("3 Scaling     : ..."), or a step's sub-line ("    motion    : ..."): what
 // follows the colon, and the time at its end, in a column of its own, apart. The time
-// is the last word when it is a number with one decimal, which no step's text ends on.
+// is the last word when it is a number with one decimal, which no step's text ends on, in
+// brackets where it is not in the total.
 // A text too long for the room before the time goes on under it, on lines that start
 // where the text does; they are put back after it.
 static std::wstring StepLine(const std::wstring& text, const wchar_t* name, double* pMs = nullptr)
@@ -935,7 +937,10 @@ static std::wstring StepLine(const std::wstring& text, const wchar_t* name, doub
 		}
 		const size_t space = rest.find_last_of(L' ', last);
 		if (space != std::wstring::npos) {
-			const std::wstring word = rest.substr(space + 1, last - space);
+			std::wstring word = rest.substr(space + 1, last - space);
+			if (word.size() > 2 && word.front() == L'(' && word.back() == L')') {
+				word = word.substr(1, word.size() - 2);
+			}
 			const size_t dot = word.find(L'.');
 			wchar_t* stop = nullptr;
 			const double value = wcstod(word.c_str(), &stop);
@@ -1089,8 +1094,6 @@ struct Result {
 	int skippedAtEnd = -1;
 	int framesAtStart = 0;
 	int framesAtEnd = 0;
-	int lateAtStart = 0;
-	int lateAtEnd = 0;
 	std::wstring nrLine, srLine, dlssTimes, aheadLine;
 	std::wstring onScreenLine;   // what DXGI saw of a picture, and what the schedule had to do
 	std::wstring vprocLine, scalingLine, prescaleTimes;
@@ -1339,22 +1342,9 @@ static bool SaveBmp(const std::wstring& path, const std::vector<BYTE>& bgra, int
 static bool ParseSkipped(const std::wstring& text, int& frames, int& skipped)
 {
 	const std::wstring line = StatsLine(text, L"Frames        : ");
-	int dropped2 = 0, failed = 0;
-	return !line.empty() && swscanf_s(line.c_str(), L"%d received, skipped %d late + %d fields, failed %d",
-		&frames, &skipped, &dropped2, &failed) >= 2;
-}
-
-// The pictures the GPU was still finishing when Present was called, at the end of the
-// Render ahead line; 0 when there is none.
-static int ParseLate(const std::wstring& text)
-{
-	const std::wstring line = StatsLine(text, L"Render ahead  : ");
-	const size_t pos = line.rfind(L" after Present");
-	if (pos == std::wstring::npos) {
-		return 0;
-	}
-	const size_t start = line.find_last_of(L' ', pos - 1);
-	return _wtoi(line.c_str() + (start == std::wstring::npos ? 0 : start + 1));
+	int failed = 0;
+	return !line.empty() && swscanf_s(line.c_str(), L"%d received, %d skipped, %d failed",
+		&frames, &skipped, &failed) >= 2;
 }
 
 #include "file_graph.inl"
@@ -1553,9 +1543,9 @@ static std::wstring TuneLine(const std::wstring& report, const wchar_t* what)
 	return report.substr(start == std::wstring::npos ? 0 : start + 1, (end == std::wstring::npos ? report.size() : end) - (start == std::wstring::npos ? 0 : start + 1));
 }
 
-// Ctrl+F9 pressed as a user presses it, the window brought to the front first: what has the
+// Ctrl and a key pressed as a user presses them, the window brought to the front first: what has the
 // focus gets the key, and the hook is on the thread of the window's owner.
-static bool PressCtrlF9(HWND hwnd)
+static bool PressCtrl(HWND hwnd, WORD vk, bool bCtrl = true)
 {
 	SetForegroundWindow(hwnd);
 	BringWindowToTop(hwnd);
@@ -1569,12 +1559,12 @@ static bool PressCtrlF9(HWND hwnd)
 		i.type = INPUT_KEYBOARD;
 	}
 	in[0].ki.wVk = VK_CONTROL;
-	in[1].ki.wVk = VK_F9;
-	in[2].ki.wVk = VK_F9;
+	in[1].ki.wVk = vk;
+	in[2].ki.wVk = vk;
 	in[2].ki.dwFlags = KEYEVENTF_KEYUP;
 	in[3].ki.wVk = VK_CONTROL;
 	in[3].ki.dwFlags = KEYEVENTF_KEYUP;
-	return SendInput(4, in, sizeof(INPUT)) == 4;
+	return bCtrl ? SendInput(4, in, sizeof(INPUT)) == 4 : SendInput(2, in + 1, sizeof(INPUT)) == 2;
 }
 
 // The tune started as its key starts it, and waited for, the window's messages pumped; at
@@ -1585,7 +1575,7 @@ static double RunTune(IBaseFilter* pRenderer, int mode, double at = 0, const std
 	LARGE_INTEGER t0;
 	QueryPerformanceCounter(&t0);
 	if (byKey) {
-		if (!pConfig || !PressCtrlF9(byKey)) {
+		if (!pConfig || !PressCtrl(byKey, VK_F9)) {
 			printf("   the key could not be pressed\n");
 			return 0;
 		}
@@ -2061,7 +2051,7 @@ static int ShowGreying()
 	int wrongFg = 0;
 	for (const bool bD3D11 : { false, true }) {
 		for (const bool bAhead : { false, true }) {
-			for (const int fg : { (int)FRAMEGEN_Off, (int)FRAMEGEN_Auto, (int)FRAMEGEN_Vfg, (int)FRAMEGEN_EchoFG, (int)FRAMEGEN_Rife, (int)FRAMEGEN_OccFGv2, (int)FRAMEGEN_OccRife }) {
+			for (const int fg : { (int)FRAMEGEN_Off, (int)FRAMEGEN_Auto, (int)FRAMEGEN_Vfg, (int)FRAMEGEN_EchoFG, (int)FRAMEGEN_Rife, (int)FRAMEGEN_OccFGv3, (int)FRAMEGEN_Occ3Rife }) {
 			for (const int slips : { (int)CADENCE_SLIPS_OnCut, (int)CADENCE_SLIPS_OnCutOrMade }) {
 				Settings_t sets;
 				sets.bUseD3D11 = bD3D11;
@@ -2082,7 +2072,7 @@ static int ShowGreying()
 					|| g.bCadenceSlips != (bList && fg == FRAMEGEN_Off) || !bOthersKept;
 				wrongFg += bWrong;
 				printf("%-9s %-9s %-9s %-8s %-8s %-8s %-9s %-8s %-6s%s\n", bD3D11 ? "yes" : "no", bAhead ? "on" : "off",
-					fg == FRAMEGEN_Off ? "off" : fg == FRAMEGEN_Auto ? "auto" : fg == FRAMEGEN_Vfg ? "VFG" : fg == FRAMEGEN_Rife ? "RIFE" : fg == FRAMEGEN_OccFGv2 ? "OccFGv2" : fg == FRAMEGEN_OccRife ? "OccFGv2 + RIFE" : "EchoFG",
+					fg == FRAMEGEN_Off ? "off" : fg == FRAMEGEN_Auto ? "auto" : fg == FRAMEGEN_Vfg ? "VFG" : fg == FRAMEGEN_Rife ? "RIFE" : fg == FRAMEGEN_OccFGv3 ? "OccFGv3" : fg == FRAMEGEN_Occ3Rife ? "OccFGv3 + RIFE" : "EchoFG",
 					slips == CADENCE_SLIPS_OnCutOrMade ? "ticked" : "-",
 					g.bFrameGenList ? "live" : "GREYED", g.bFrameGenTarget ? "live" : "GREYED", g.bFrameGenVfg ? "live" : "GREYED",
 					g.bCadenceSlips ? "live" : "GREYED", bOthersKept ? "kept" : "MOVED", bWrong ? "   <-- WRONG" : "");
@@ -2101,7 +2091,7 @@ static int ShowGreying()
 
 	// The motion vectors: each DLSS step's list with that step -- DLSS SR's with DLSS SR, DLSS 5
 	// NR's with DLSS 5 NR, the DLAA's with the Picture cleaner or DLSS SR's own DLAA -- and what
-	// EchoFG's and OccFGv2's pictures stand on where they may make them (the frame generation, what
+	// EchoFG's and OccFGv3's pictures stand on where they may make them (the frame generation, what
 	// NVIDIA VFG has no time for included, or with it off the hiccups' made pictures), which
 	// MeasureMotion and CadenceTakePicture
 	// hand it; Optical Flow's resolution with any of them, and with NVIDIA VFG, which measures its
@@ -2115,7 +2105,7 @@ static int ShowGreying()
 	for (const bool bD3D11 : { false, true }) {
 		for (const int dlss : { 0, 1, 2, 3, 4 }) {   // none, DLSS 5 NR, DLSS SR, DLSS SR with its DLAA, the Picture cleaner
 			for (const bool bAhead : { false, true }) {
-				for (const int fg : { (int)FRAMEGEN_Off, (int)FRAMEGEN_Auto, (int)FRAMEGEN_Vfg, (int)FRAMEGEN_EchoFG, (int)FRAMEGEN_Rife, (int)FRAMEGEN_OccFGv2, (int)FRAMEGEN_OccRife }) {
+				for (const int fg : { (int)FRAMEGEN_Off, (int)FRAMEGEN_Auto, (int)FRAMEGEN_Vfg, (int)FRAMEGEN_EchoFG, (int)FRAMEGEN_Rife, (int)FRAMEGEN_OccFGv3, (int)FRAMEGEN_Occ3Rife }) {
 					for (const int slips : { (int)CADENCE_SLIPS_OnCut, (int)CADENCE_SLIPS_OnCutOrMade }) {
 						Settings_t sets;
 						sets.bUseD3D11 = bD3D11;
@@ -2165,7 +2155,7 @@ static int ShowGreying()
 							printf("%-6s %-7s %-6s %-9s %-8s %-6s %-6s %-6s %-8s %-11s %-8s %-6s%s\n", bD3D11 ? "yes" : "no",
 								dlss == 0 ? "none" : dlss == 1 ? "NR" : dlss == 2 ? "SR" : dlss == 3 ? "SR+DLAA" : "cleaner",
 								bAhead ? "on" : "off",
-								fg == FRAMEGEN_Off ? "off" : fg == FRAMEGEN_Auto ? "auto" : fg == FRAMEGEN_Vfg ? "VFG" : fg == FRAMEGEN_Rife ? "RIFE" : fg == FRAMEGEN_OccFGv2 ? "OccFGv2" : fg == FRAMEGEN_OccRife ? "OccFGv2 + RIFE" : "EchoFG",
+								fg == FRAMEGEN_Off ? "off" : fg == FRAMEGEN_Auto ? "auto" : fg == FRAMEGEN_Vfg ? "VFG" : fg == FRAMEGEN_Rife ? "RIFE" : fg == FRAMEGEN_OccFGv3 ? "OccFGv3" : fg == FRAMEGEN_Occ3Rife ? "OccFGv3 + RIFE" : "EchoFG",
 								slips == CADENCE_SLIPS_OnCutOrMade ? "made" : "cut",
 								g.bMotionSR ? "live" : "GREYED", g.bMotionNR ? "live" : "GREYED", g.bMotionDlaa ? "live" : "GREYED",
 								g.bMotionMade ? "live" : "GREYED", g.bMotionResolution ? "live" : "GREYED",
@@ -2727,7 +2717,6 @@ static Result RunConfig(HMODULE hFilter, HWND hwnd, const Config& config, SIZE s
 
 	std::wstring text = StatsText(pRenderer);
 	ParseSkipped(text, result.framesAtStart, result.skippedAtStart);
-	result.lateAtStart = ParseLate(text);
 
 	// --logo: the analysis started as the button starts it.
 	std::wstring lastLogo;
@@ -2797,6 +2786,23 @@ static Result RunConfig(HMODULE hFilter, HWND hwnd, const Config& config, SIZE s
 					owner == GetCurrentThreadId() ? L"still this one" : owner ? L"MOVED" : L"GONE with the thread that made it", done.load(),
 					StatsLine(text, L"Frames        : ").c_str());
 			}
+		}
+		if (g_bStatsKey && (i == 10 || i == 20 || i == 30)) {
+			// Ctrl+J, J alone, which is nobody's, and Ctrl+J again. A player that has the key itself
+			// is left it: this bench copied as mpc-hc64.exe is taken for one.
+			wchar_t self[MAX_PATH] = {};
+			GetModuleFileNameW(nullptr, self, MAX_PATH - 1);
+			const wchar_t* name = wcsrchr(self, L'\\');
+			const bool bTaken = i != 20 && !(name && (!_wcsnicmp(name + 1, L"mpc-hc", 6) || !_wcsnicmp(name + 1, L"mpc-be", 6)));
+			Settings_t before, after;
+			pVR->GetSettings(before);
+			const bool bPressed = PressCtrl(hwnd, 'J', i != 20);
+			Pump(300);
+			pVR->GetSettings(after);
+			const bool bRight = bPressed && (before.bShowStats != after.bShowStats) == bTaken;
+			printf("   %4.1f s  %s: the statistics %s -> %s%s\n", i / 10.0, i == 20 ? "J alone" : "Ctrl+J",
+				before.bShowStats ? "shown" : "hidden", after.bShowStats ? "shown" : "hidden", bRight ? "" : "   FAIL");
+			result.changeFailures += !bRight;
 		}
 		if (g_bPresetKeys) {
 			// Two presets that differ in something the statistics name, saved through
@@ -2962,7 +2968,6 @@ static Result RunConfig(HMODULE hFilter, HWND hwnd, const Config& config, SIZE s
 	}
 
 	ParseSkipped(text, result.framesAtEnd, result.skippedAtEnd);
-	result.lateAtEnd = ParseLate(text);
 	// The report keeps its own lines as they were: what the statistics now say step by
 	// step is put back into them.
 	result.nrLine = StepLine(text, L"DLSS 5 NR");
@@ -4003,6 +4008,7 @@ static ChromaMetrics ScoreChroma(const std::vector<BYTE>& test, const std::vecto
 
 #include "d3d11_source.inl"
 #include "toggle_suite.inl"
+#include "rotation_suite.inl"
 
 int wmain(int argc, wchar_t* argv[])
 {
@@ -4131,6 +4137,10 @@ int wmain(int argc, wchar_t* argv[])
 			g_bChroma10 = !wcscmp(argv[i], L"--chroma10") || !wcscmp(argv[i], L"--clean10");
 			g_bClean = !wcsncmp(argv[i], L"--clean", 7);
 			chromaFile = argv[i + 1];
+		} else if ((!wcscmp(argv[i], L"--rotate") || !wcscmp(argv[i], L"--rotate10")) && i + 1 < argc) {
+			g_bChroma = g_bRotate = true;
+			g_bChroma10 = !wcscmp(argv[i], L"--rotate10");
+			chromaFile = argv[i + 1];
 		} else if (!wcscmp(argv[i], L"--deblock")) {
 			g_filmDeblock = _wtoi(argv[i + 1]);
 		} else if (!wcscmp(argv[i], L"--spp")) {
@@ -4184,6 +4194,8 @@ int wmain(int argc, wchar_t* argv[])
 			g_bLetterbox = true;
 		} else if (!wcscmp(argv[i], L"--presets")) {
 			g_bPresetKeys = true;
+		} else if (!wcscmp(argv[i], L"--statskey")) {
+			g_bStatsKey = true;
 		} else if (!wcscmp(argv[i], L"--jolt")) {
 			g_bJolt = true;
 		} else if (!wcscmp(argv[i], L"--greying")) {
@@ -4325,6 +4337,14 @@ int wmain(int argc, wchar_t* argv[])
 	if (pageSeconds > 0) {
 		static const CLSID CLSID_SettingsPage = { 0xB6F4E8A2, 0x3C71, 0x4D59, { 0x9E, 0x80, 0x1F, 0x2A, 0x7C, 0x4B, 0x5D, 0x63 } };
 		const int rc = ShowPropertyPage(hFilter, hwnd, pageSeconds, CLSID_SettingsPage, clickControls);
+		DestroyWindow(hwnd);
+		CoUninitialize();
+		return rc;
+	}
+
+	if (g_bRotate) {
+		const int rc = RunRotationSuite(hFilter, hwnd, source, only,
+			std::wstring(exe).substr(0, std::wstring(exe).find_last_of(L'\\')).c_str(), g_bChromaVerbose);
 		DestroyWindow(hwnd);
 		CoUninitialize();
 		return rc;
@@ -4525,6 +4545,7 @@ int wmain(int argc, wchar_t* argv[])
 	std::map<int, double> calGradient;          // --sharpencal: each run's mean luma gradient
 	int calW = 0, calH = 0;
 	std::map<int, std::wstring> cleanLines;     // and what the statistics said of the cleaning
+	std::map<int, std::wstring> cleanPaths;     // and of what converted the picture
 	// --dlaaafter, whatever the mode: its own step after the resizing where DLSS SR is off,
 	// none where it is on (it gives way), and with DLSS 5 NR after the upscaling, before the
 	// network or, with --dlaaafternr, after it. --dlaabefore: the same before the resizing, and
@@ -4538,7 +4559,7 @@ int wmain(int argc, wchar_t* argv[])
 		if (!dlaa.empty()) {
 			wprintf(L"   DLAA         : %s%s\n", dlaa.c_str(), dlaaMs >= 0 ? std::format(L", {:.1f} ms", dlaaMs).c_str() : L"");
 		}
-		const bool bRuns = dlaa.find(L"DLSS SR DLAA") != std::wstring::npos;
+		const bool bRuns = !dlaa.compare(0, 7, L"preset ");
 		if (config.bSR && !dlaa.empty()) {
 			printf("   FAIL: a DLAA step after the resizing with DLSS SR on, which it is to give way to\n");
 			failures++;
@@ -4618,7 +4639,7 @@ int wmain(int argc, wchar_t* argv[])
 		// --cadence: who made the hiccups' interpolated frames, VFG and its model or EchoFG, as the
 		// Cadence step says it at the end, and the hiccups counted.
 		if (g_filmCadence >= 0) {
-			for (const wchar_t* who : { L"VFG", L"OccFGv2", L"EchoFG" }) {
+			for (const wchar_t* who : { L"VFG", L"OccFGv3", L"EchoFG" }) {
 				double ms = -1;
 				const std::wstring line = StepLine(r.statsAll, who, &ms);
 				if (!line.empty()) {
@@ -4643,18 +4664,18 @@ int wmain(int argc, wchar_t* argv[])
 			// filter), it has to have run and made some: a session that never started, or pictures all
 			// EchoFG's, would otherwise pass for EchoFG. Not where nothing made pictures at all (render
 			// ahead off).
-			const bool bRife = g_filmFrameGen == FRAMEGEN_Rife || g_filmFrameGen == FRAMEGEN_OccRife;
+			const bool bRife = g_filmFrameGen == FRAMEGEN_Rife || g_filmFrameGen == FRAMEGEN_Occ3Rife;
 			if (bRife && who.empty()) {
 				printf("   (no frame generation in this configuration)\n");
 			} else if (bRife) {
 				double rifeMs = -1;
 				const std::wstring rife = StepLine(r.statsAll, L"RIFE", &rifeMs);
 				wprintf(L"   RIFE         : %s%s\n", rife.empty() ? L"(no line)" : rife.c_str(), rifeMs >= 0 ? std::format(L", {:.1f} ms", rifeMs).c_str() : L"");
-				const size_t of = rife.find(L"; ");
+				const size_t of = rife.rfind(L", ");   // "DirectML, 476 of 2100 in time"
 				const unsigned long long taken = of != std::wstring::npos ? wcstoull(rife.c_str() + of + 2, nullptr, 10) : 0;
-				if (who.find(L"no folder RIFE") != std::wstring::npos) {
+				if (who.find(L"RIFE not detected") != std::wstring::npos) {
 					printf("   (RIFE's folder is not there: the pictures were EchoFG's)\n");
-				} else if (who.find(L"RIFE too slow here") != std::wstring::npos) {
+				} else if (who.find(L"RIFE too slow") != std::wstring::npos) {
 					printf("   (RIFE left for EchoFG, too slow for this GPU at this size: the renderer's own judgement)\n");
 				} else if (!wcstoull(pictures.c_str(), nullptr, 10) && r.aheadLine.empty()) {
 					// Nothing made at all, EchoFG's none either, and no render ahead: DXGI gave no
@@ -4862,6 +4883,7 @@ int wmain(int argc, wchar_t* argv[])
 			const CleanMetrics m = ScoreClean(r.picture, firstPicture, firstW, firstH);
 			cleanScores[c] = m;
 			cleanLines[c] = artifacts;
+			cleanPaths[c] = r.vprocLine;
 			printf("   %-44s psnr %6.2f  block %.3f\n\n", config.name, m.psnr, m.block);
 			continue;
 		}
@@ -5019,8 +5041,8 @@ int wmain(int argc, wchar_t* argv[])
 			printf("   no Sync offset read\n");
 			failures++;
 		}
-		printf("   frames       : %d shown while measuring, %d skipped, %d after Present (%d while settling)\n",
-			r.framesAtEnd - r.framesAtStart, r.skippedAtEnd - r.skippedAtStart, r.lateAtEnd - r.lateAtStart, r.lateAtStart);
+		printf("   frames       : %d shown while measuring, %d skipped\n",
+			r.framesAtEnd - r.framesAtStart, r.skippedAtEnd - r.skippedAtStart);
 		printf("   state changes: pause %.2f s, run %.2f s, stop %.2f s\n", r.stopSeconds[0], r.stopSeconds[1], r.stopSeconds[2]);
 		for (double s : r.stopSeconds) {
 			if (s > 1.0) {
@@ -5086,13 +5108,28 @@ int wmain(int argc, wchar_t* argv[])
 	// SPP leaves fewer blocks than PP7 at the same level. The two that keep the picture sharp do not
 	// set out to: they are measured on what else they leave (dlssnr_harness --tclean).
 	if (g_bClean && only < 0) {
-		const struct { int off, on; const wchar_t* where; } pairs[] = {
-			{ 1, 2, L"on the planes" }, { 4, 5, L"back into the processor's planes" }, { 6, 7, L"on the planes" },
+		// The statistics name the method and its level, and the step above them what converts the picture:
+		// a run that went by another path than the one it is named after would gain as well.
+		const wchar_t* shaders = L"shaders, chroma ";
+		const wchar_t* processor = L"D3D11 VP to ";
+		const wchar_t* replaced = L"4:2:0 -> 4:4:4 ";
+		const auto Said = [&](int run, const wchar_t* what, const wchar_t* path) {
+			if (cleanLines[run].find(what) != 0) {
+				wprintf(L"   FAIL: the statistics do not say %s\n", what);
+				failures++;
+			}
+			if (cleanPaths[run].find(path) != 0) {
+				wprintf(L"   FAIL: the picture was not converted by \"%s\"\n", path);
+				failures++;
+			}
 		};
-		const struct { int off, on, pp7; const wchar_t* where; bool bFewer; } otherPairs[] = {
-			{ 1, 10, 2, L"SPP 3, on the planes", true }, { 4, 11, 5, L"SPP 3, back into the processor's planes", true },
-			{ 1, 12, 2, L"Grid Deblock 3, on the planes", false }, { 4, 13, 5, L"Grid Deblock 3, back into the processor's planes", false },
-			{ 1, 14, 2, L"Neural Deblock 3, on the planes", false }, { 4, 15, 5, L"Neural Deblock 3, back into the processor's planes", false },
+		const struct { int off, on; const wchar_t* path; } pairs[] = {
+			{ 1, 2, shaders }, { 4, 5, processor }, { 6, 7, replaced },
+		};
+		const struct { int off, on, pp7; const wchar_t* what; const wchar_t* path; bool bFewer; } otherPairs[] = {
+			{ 1, 10, 2, L"SPP 3", shaders, true }, { 4, 11, 5, L"SPP 3", processor, true },
+			{ 1, 12, 2, L"Grid Deblock 3", shaders, false }, { 4, 13, 5, L"Grid Deblock 3", processor, false },
+			{ 1, 14, 2, L"Neural Deblock 3", shaders, false }, { 4, 15, 5, L"Neural Deblock 3", processor, false },
 		};
 		printf("the artifact removal, path by path\n");
 		double lo = 1e9, hi = -1e9;
@@ -5109,10 +5146,7 @@ int wmain(int argc, wchar_t* argv[])
 				printf("   FAIL: the cleaning did not take the blocks out on this path\n");
 				failures++;
 			}
-			if (cleanLines[p.on].find(p.where) == std::wstring::npos) {
-				wprintf(L"   FAIL: the statistics do not say it ran %s\n", p.where);
-				failures++;
-			}
+			Said(p.on, L"PP7 3", p.path);
 			lo = std::min(lo, b.block);
 			hi = std::max(hi, b.block);
 		}
@@ -5154,10 +5188,7 @@ int wmain(int argc, wchar_t* argv[])
 				printf("   FAIL: it left as many blocks as PP7\n");
 				failures++;
 			}
-			if (cleanLines[p.on].find(p.where) == std::wstring::npos) {
-				wprintf(L"   FAIL: the statistics do not say %s\n", p.where);
-				failures++;
-			}
+			Said(p.on, p.what, p.path);
 			// Two paths a method, one after the other.
 			if ((&p - otherPairs) % 2 == 0) {
 				lo = hi = b.block;

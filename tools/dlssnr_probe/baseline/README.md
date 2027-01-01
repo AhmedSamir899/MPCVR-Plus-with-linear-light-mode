@@ -1,9 +1,9 @@
 # The reference numbers
 
-`run_all_report.txt` here is what the whole battery measured on 28 December 2026, on an
+`run_all_report.txt` here is what the whole battery measured on 1 January 2027, on an
 RTX 4060 (driver 621.40) with the Windows desktop in HDR, Windows' hardware-accelerated GPU
 scheduling on and NVIDIA's *Prefer maximum performance* set in the driver's global settings,
-all fifty-one steps green. The filter and the tools are the code of `80719092`, as the
+all fifty-four steps green. The filter and the tools are the code of `1d1abbbe`, as the
 report's commit line says, both built by MSVC 14.44, and every step is of the one run. `run_all.cmd` masks
 the working folder and the user's profile in it (`<repo>`, `%USERPROFILE%`). It is the thing a
 merge from upstream is compared against, at step 8 of
@@ -38,6 +38,90 @@ down. The tables move with:
 So the baseline is a local artefact of a known-good state, not a universal truth. When a
 merge lands and the numbers are explained, replace this file with the new report — that is
 step 10.
+
+## 1 January 2027: a GPU short of time, turned pictures, Ctrl+J
+
+Against the report of 31 December (`c9c06e5a`), 4657 rows compared, 19 moved, 1 gone and 75 new, no failure in either; fifty-four steps
+where there were fifty-one, on the same machine, driver and saved settings. The code since is `4385c995` to `1d1abbbe`: NVIDIA VFG tried on
+every card and its failures said, what a turned picture's chroma goes through, Ctrl+J, and what the filter does on a GPU that has not the
+time.
+
+- **Three steps are new**: "a picture the player turns", in eight and ten bits, each way through the chain at 90, 180 and 270 degrees against
+  the same way unturned, and "Ctrl+J in a player without it", with real keys.
+- **The other new rows** are in "the cadence slips' schedule": a generator held up now and then that is kept and one that has not the time that is left,
+  at five of the screen's and the film's rates; the frames back in step after the GPU was held up; the pictures left undrawn on a GPU behind the
+  film, against the film drawn whatever its refresh; and what the made frames' shortfalls ask of DLSS 5 NR's working size.
+- **Two rows moved for the code**, and both are checks that pass: "24@60, a late start" waits 16 times for 39 and leaves out 14 frames for
+  18 before it is in step, "24@50, a late start" waits 14 times for 10. Once settled, the film is as far from its time as it was.
+- The other 17 are none of them the code's: 10 of the logo step, its logos through x264, by 0.5 dB or 1.1 codes at most, as from one run to the next; 3 of "HDR
+  settings changed while playing", 0.7 of a picture a second counted over a moment; 4 of times, VFG's, 6.2 ms a picture for 6.3, the
+  Total of the HDR curve's step, 0.1 ms, and the pipeline's from upload to done, 9.96 ms for 9.66.
+- The row gone is a place of the film the HDR curve's tune measured in "the HDR curve's tune and the player's Play", which a clock stops: 7 places
+  for 8.
+- **What this report does not hold** is a slow GPU: the battery runs on the card as it is. The manual's table of a GPU held to lower
+  clocks comes from films played in a copy of the player, and the schedule's rows above are its arithmetic.
+
+## 31 December 2026: OccFGv3 + RIFE, and OccFGv2 gone
+
+Against the report of 30 December (`521559bc`), 4657 rows compared, 27 moved, none gone and none new, no failure in either;
+fifty-one steps, on the same machine, driver and saved settings. The code since is `df3bfc47` to `c9c06e5a`: OccFGv3 with RIFE's motion
+beside its own, and OccFGv2 and OccFGv2 + RIFE taken out, OccFGv3 having done better than either in as much time.
+
+- **What changed is in words and tables the comparison does not read**, so it was read by eye. In "the picture made for a cadence slip",
+  what was asked of OccFGv2 is asked of OccFGv3, at 1080p and 2160p: its picture stepped down is EchoFG's and its own again once
+  asked for, the pictures made from a pair's kept passes are to the byte those made from nothing, and the passes are kept only
+  under the pair's own name. What it takes there: 3.34 ms for the first picture of a pair and 1.71 for each after it at 1080p, 4.17 and 2.10 at
+  2160p. *What the Settings page greys* has lost OccFGv2's rows and gained OccFGv3 + RIFE's.
+- The 27 rows that moved are none of them the code's: 14 of the logo step, its logos through x264 alone, by 0.7 dB at most, as from one run to
+  the next; 5 of "HDR settings changed while playing", 0.7 of a picture a second counted over a moment; 8 of times, VFG's, 6.34 ms a picture for
+  6.53, the Totals of the snapshot step and of the HDR curve's, 0.1 ms, and the pipeline's from upload to done, 9.66 ms for 12.77.
+- **What this report does not hold** is RIFE, whose models are not in the repository, nor the shots both generators were made for:
+  [FG_BENCH.md](../FG_BENCH.md) gives the figures and the commands.
+
+## 30 December 2026: OccFGv3
+
+Against the report of 29 December (`5b3637e3`), 4656 rows compared, 21 moved, none gone and 1 new, no failure in either;
+fifty-one steps, on the same machine, driver and saved settings. The code since is `e785bf20` and `521559bc`: OccFGv3 in the list and in
+OccFGv2's place where VFG does not run, and what trained it.
+
+- **What is new** is in "the picture made for a cadence slip": OccFGv3 through the frame maker, its own picture and EchoFG's once stepped
+  down, at 1080p and 2160p, and against the picture truly there. The step down from VFG goes through it now. The page's
+  rules (*what the Settings page greys*) have its rows too.
+- The 21 rows that moved are none of them the code's: 13 of the logo step, its logos through x264 alone, by 0.8 dB at most, as from one run to the
+  next; 2 of "HDR settings changed while playing", pictures a second counted over a moment; 6 of times, VFG's, 6.5 ms a picture for 6.4, and the
+  pipeline's from upload to done.
+- **What this report does not hold** is the shots OccFGv3 was made for: they are not in the repository, and [FG_BENCH.md](../FG_BENCH.md) gives
+  the figures and the command.
+
+## 29 December 2026: cards without VFG, slow cards, and the statistics in fewer words
+
+Against the report of 28 December (`74519cbc`), 4640 rows compared, 406 moved, 1 gone and 17 new, no failure
+in either; fifty-one steps, on the same machine, driver and saved settings. The code since is `f6c6f897` to
+`5b3637e3`: VFG asked for only on a card that has it, the hiccups watched once the film's rate is sure and
+their frame timed anew at each size, and the statistics in fewer words.
+
+- **Three steps are not of the one run.** The two of "artifact removal through the filter" failed, nine times
+  each, with every picture as it was to the hundredth of a decibel: the bench looked for words the statistics
+  had lost. `5c309c36` has it read the new ones, and has "the picture made for a cadence slip" measure its costs
+  before its new check and not after: the copy of a 4K picture read 0.095 ms there, and reads 0.009 again, as in
+  the reports before. The three were run again once it had ended, as the battery runs them and by the same
+  filter, and stand in the report in the place of the first ones.
+- **The new rows** are checks: 9 of "the cadence slips' schedule", a film's rate measured on stamps rounded to
+  the millisecond, and 4 of the hiccup's frame timed anew at three sizes. The other 4 are the picture from
+  which each of the 9 that owes hiccups was watched.
+- 390 rows moved in "the cadence slips' schedule", and one of them says something. The others are checks that
+  say `ok` and are matched by their place in the step: the new ones stand before them, and every line the step
+  had is in it still, to the character. The one is "23.976@60 else made, DXGI's count going back 1", 9 made
+  for 6 with the same intervals played: the counts go on when the presentation is started again part of the
+  way through a film, and only a start, a pause or a seek clears them.
+- The row gone is a place of the film the HDR curve's tune measured in "the HDR curve's tune and the player's
+  Play": it is stopped after 1.5 s, and had measured 7 places by then for 8. The seven read what they did.
+- 16 rows moved elsewhere, none of them the code's:
+  - 13 of the logo step, its logos through x264 alone, as from one run to the next, by 0.9 dB at most;
+  - 1 of "HDR settings changed while playing", 0.7 of a picture a second counted over a moment;
+  - 2 of times: VFG's, 6.38 ms a picture for 6.25, and the pipeline's from upload to done, 8.25 for 10.49.
+- **What this report does not hold** is a slower card: no step of the battery lowers the GPU's clock. It was
+  measured in MPC-HC with the clock held down, and the manual gives the figures.
 
 ## 28 December 2026: two, three and four times the film
 

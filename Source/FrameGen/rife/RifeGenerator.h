@@ -108,7 +108,7 @@ public:
 	bool Start(ID3D11Device* pDevice, UINT w, UINT h, DXGI_FORMAT format, const std::wstring& dir, const std::wstring& modelDir = {});
 	// Waits for its thread, which may be making the session (seconds): the caller that cannot wait
 	// asks it to Stop, and releases it once Finished.
-	// Before Start: what it makes is not the picture but the motion it found, for OccFGv2 to weigh
+	// Before Start: what it makes is not the picture but the motion it found, for OccFGv3 to weigh
 	// (cs_rife_unpack.hlsl, MOTION), at half the pictures' size, a quarter above 2560x1440.
 	void SetMotion(bool bMotion) { m_bMotion = bMotion; }
 	void Release();
@@ -144,6 +144,7 @@ public:
 	const std::wstring& ModelName() const { return m_modelName; }
 	// Why TensorRT is not what runs, where its folder is there; empty otherwise.
 	std::wstring TensorRTWhy() const { std::lock_guard lock(m_mutex); return m_trtWhy; }
+	bool OnTensorRT() const { return m_bTrt; }   // once ready
 
 private:
 	struct Job {

@@ -52,6 +52,7 @@
 #include "SubPic/DX11SubPic.h"
 
 #include <atomic>
+#include <bit>
 
 #define TEST_SHADER 0
 
@@ -91,6 +92,7 @@ private:
 
 	Tex11Video_t m_TexSrcVideo; // for copy of frame
 	Tex2D_t m_TexConvertOutput;
+	Tex2D_t m_TexVPRotation; // what the NVIDIA VP writes of a picture to be turned (UseShaderVPRotation)
 	Tex2D_t m_TexResize;        // for intermediate result of two-pass resize
 	CTex2DRing m_TexsPostScale;
 	Tex2D_t m_TexDither;
@@ -414,9 +416,16 @@ private:
 	CNRWorkingSize m_NRWorkingSize;
 	bool m_bNRResize = false;
 	int  NRWorkingScale() const { return m_iDlssNRWorkingScale != DLSSNR_SCALE_AUTO ? m_iDlssNRWorkingScale : m_NRWorkingSize.Percent(); }
-	CGpuSpan m_NRSpan;                     // a new picture's drawing, while the size is being found
+	CGpuSpan m_DrawSpan;                   // a new picture's drawing, while the size is being found or frames are made
+	bool DrawSpanWatched() const { return NRSizeWatched() || m_iFrameGen != FRAMEGEN_Off || m_iCadenceSlips == CADENCE_SLIPS_OnCutOrMade; }
+	double m_dDrawSpanMs = -1;             // the last one known
 	double m_dNRSpanMs = -1;
 	double NRFrameMs() const;              // a frame of the film, 0 where nothing is to be found
+	// A sample whose refresh has gone by while the GPU is still at the picture before it: left out before
+	// anything is spent on it.
+	bool LeaveUndrawn(REFERENCE_TIME rtStart);
+	void LeftOutUndrawn(REFERENCE_TIME rtStart);
+	int m_undrawnRun = 0;
 	bool NRSizeWatched() const { return m_iDlssNRWorkingScale == DLSSNR_SCALE_AUTO && m_bDlssNRActive && !m_NRWorkingSize.Settled(); }
 	void WatchNRWorkingSize();             // a new picture has been drawn
 	void ResizeDlssNR();
@@ -692,7 +701,7 @@ private:
 	void CadenceReadTiming();
 	// The picture at t between the last two into the made picture index: on the motion stage's
 	// vectors when it measured this picture for EchoFG, else on the pair's (CFrameMaker::Make).
-	// bEchoFG: OccFGv2's or EchoFG's even where VFG makes the pictures, a hiccup VFG has no time for.
+	// bEchoFG: OccFGv3's or EchoFG's even where VFG makes the pictures, a hiccup VFG has no time for.
 	// Configure's parts for what is this fork's, each in its file.
 	void TakePlainSettings(const Settings_t& config);
 	bool ConfigureDlss(const Settings_t& config);
@@ -778,10 +787,35 @@ private:
 	// (CFrameMaker::StepDown): what it takes to make an interval's pictures, against the interval;
 	// and, of the last pictures planned, how many had no time.
 	void FgJudge();
-	unsigned m_fgPlanned = 0, m_fgShort = 0;
-	unsigned m_fgShortLate = 0;                // of those, the frames whose refresh had gone before they were asked for
+	CShortFrames m_fgShorts;                   // the made pictures with no time, of the last ones planned
+	// The way back into step, and the pictures whose interval came short of a made one: since the film
+	// began, and in a row. DLSS 5 NR's working size at Auto goes by them too (WatchNRWorkingSize).
+	CCatchUp m_fgCatchUp;
+	unsigned m_fgMissedBefore = 0;
+	unsigned m_fgShortPictures = 0, m_fgShortRun = 0;
+	void FgKeepUp();
+	// EchoFG, the last of them, with no time either: the frame generation stops, and the film goes on at its
+	// own cadence, its hiccups hidden, where it went on asking for frames that came late for as long as
+	// it lasted. Until the setting, the film or the size on the screen changes, or a seek, three times at most.
+	void FgStop(const std::wstring& why);
+	bool FgStopped() const { return m_bFgStopped && m_fgStoppedSize == m_videoRect.Size(); }
+	bool m_bFgStopped = false;
+	CSize m_fgStoppedSize;
+	int m_fgAskedAgain = 0;
+	static constexpr int kFgAskAgain = 3;
+	bool m_bFgRetimed = false;                 // EchoFG's time asked for again already, before it is given up
+	void FgAskAgain();
+	int m_fgLeft = 0;                          // what was left for want of time, as FgAskAgain last saw it
+	int m_fgLeftPictures = 0;                  // pictures since
+	double m_fgSpanMs = 0, m_fgLeftMs = 0;     // what a picture takes the GPU to draw, lately and then
+	double m_fgFasterMs = 0;                   // how long it has been that much faster
+	void FgCountAgain() { m_fgWarm = 0; m_fgShorts.Clear(); }
 	unsigned m_fgLateJudged = 0;               // the schedule's count of them as FgJudge last read it
 	static constexpr unsigned kFgWarm = 60;    // made pictures planned before any is counted
+	// VFG left where it failed on so many pictures in a row: the frame generation's, 4 s of them at
+	// 60 fps, and the hiccups', which come one at a time (VfgFails).
+	static constexpr unsigned kFgVfgFails = 240, kSlipVfgFails = 4;
+	unsigned m_vfgMissNoted = 0;               // pictures it failed on noted in the trace, the first few
 	unsigned m_fgWarm = 0;
 	// Nothing judged for this long after the screen's mode changed, or its refresh was seen to.
 	static constexpr ULONGLONG kFgSettleMs = 5000;
@@ -791,22 +825,62 @@ private:
 	long long m_fgGpuFree = 0;                 // when the GPU is reckoned to be done with the last one made
 	long long m_fgRifeFree = 0;                // when RIFE is reckoned to be done with what it was asked for, 0 when it is
 	int m_fgRifeTraced = 0;                    // RIFE's state as the trace last said it
-	uint64_t m_fgRifeJudgedFrames = 0, m_fgRifeJudgedTaken = 0;   // RIFE's counts as FgJudge last judged them
+	bool m_bFgVfgTraced = false;               // and that VFG cannot run
+	uint64_t m_fgRifeJudgedFrames = 0, m_fgRifeJudgedTaken = 0;   // RIFE's counts as FgJudge last read them
 	unsigned m_fgRifeJudgedShort = 0;          // and the frames not made or left out, then
+	CShortFrames m_fgRifeShorts, m_fgRifeMissed;   // the frames short while RIFE runs, and those it did not make in time
 	int m_fgHeldRife = -1;                     // RIFE's picture asked for the frame held back, not done in time
 	unsigned m_fgShortNoted = 0;               // pictures with no time noted in the trace, the first few
+	std::atomic<bool> m_bCountsStart = false;  // the schedule's counts start over with the next picture (PicturesStart)
 	std::atomic<int> m_cadenceAhead = 0;       // how much earlier samples are asked for so that one can be made, 100 ns
 	unsigned m_cadenceMadeFailed = 0;          // forced slips a made picture could not be had for
 	// The hiccups' interpolated frame where the frame generation makes none, VFG's model one step
 	// cheaper where it has no room (CFrameMaker::StepDown): decided on what it takes against a
-	// refresh before a hiccup needs it, and on two hiccups in a row it had no time for.
+	// refresh before a hiccup needs it, and on two hiccups of the last four it had no time for.
+	// OccFGv3 then gives way to EchoFG the same way, or before the first where it plainly cannot be
+	// there in time (CadenceJudgeOwn).
 	void CadenceJudgeVfg();
+	void CadenceJudgeOwn();
 	void CadenceShort(bool bVfg);
 	void CadenceVfgDown(const std::wstring& why);
-	bool OccDown(const std::wstring& why);
-	unsigned m_cadenceShort = 0;               // hiccups in a row VFG had no time for
-	unsigned m_cadenceOwnShort = 0;            // and OccFGv2
-	bool m_bCadenceRetimeEcho = false;         // a hiccup refused on OccFGv2's or EchoFG's time: timed again
+	bool VfgFails(unsigned inARow);
+	bool OwnDown(const std::wstring& why);
+	// The last four hiccups a generator was wanted for, a bit each: set, it had no time. In a row was
+	// not enough to ask: one that missed every other one was never left.
+	struct Shorts {
+		unsigned bits = 0;
+		void Made() { bits = bits << 1 & 0xF; }
+		bool Short() { bits = (bits << 1 | 1) & 0xF; return std::popcount(bits) >= 2; }   // too many
+	};
+	Shorts m_cadenceShort;                     // VFG's
+	Shorts m_cadenceOwnShort;                  // OccFGv3's
+	int m_cadenceNoRoom = 0;                   // pictures in a row OccFGv3 would have had no time after
+	// Hiccups in a row EchoFG had no time for, and the interpolated frame given up after so many: on a GPU
+	// that does not keep up with the film, one in every six pictures asked for a frame and timed another for nothing.
+	int m_cadenceRefusedRun = 0;
+	static constexpr int kCadenceRefused = 8;
+	bool CadenceMakes() const { return m_cadenceRefusedRun < kCadenceRefused; }
+	// What a hiccup's made picture takes beyond its own GPU time, from the moment it is asked for to
+	// the GPU being done with it: its commands written, the GPU coming to them, the drawn picture kept
+	// and the overlays drawn again. The longest of the last four, VFG's apart from the others', and a
+	// millisecond to spare; reckoned from the picture's time until one has been made. A hiccup refused
+	// for want of that time says nothing of it: what is reckoned then comes down by itself, or one
+	// frame out of the ordinary would have every hiccup after it refused.
+	double CadenceMarginMs(bool bVfg) const;
+	void CadenceTook(bool bVfg, double overMs);
+	void CadenceRefused(bool bVfg);
+	struct Over {
+		float ms[4] = {};
+		int count = 0, next = 0;
+	};
+	Over m_cadenceOver[2];                     // OccFGv3's and EchoFG's, VFG's
+	int m_cadenceIdle = 0;                     // pictures drawn since one was last wanted for them
+	bool m_bCadenceRetimeEcho = false;         // a hiccup refused on OccFGv3's or EchoFG's time: timed again
+	void CadenceTimeUnseen(long long tickCall);
+	bool m_bCadenceUnseenWanted = false;       // one to time on the picture at hand, before its Present or after it
+	bool m_bCadenceUnseen = false;             // one timed after the last Present: the next picture's time is not only its own
+	bool m_bCadenceWaited = false;             // SlipWaiting at the last picture
+	int m_cadenceSinceTimed = 0;               // pictures
 	// MPCVR_CADENCE_DUMP: the first made pictures kept with the two they were made between
 	Tex2D_t m_TexCadenceDump[3];
 	bool m_bCadenceDumpPending = false;
@@ -819,7 +893,9 @@ private:
 	bool CadencePresentMade(const CPresentSchedule::Plan& plan, CComPtr<ID3D11Texture2D>& pBackBuffer, bool bMeasure, bool bTrace, const CPacingTrace::Picture& traced);
 	void CadenceUpdateAhead();
 	void CadenceReset();
-	void CadenceRelease(bool bWait = true);   // bWait: for RIFE's session, if one is being made
+	// bWait: for RIFE's session, if one is being made. bAskVfgAgain: a VFG that could not run is tried
+	// again when it is next wanted.
+	void CadenceRelease(bool bWait = true, bool bAskVfgAgain = true);
 	// rtSubtitles: the subtitles of that time, a made picture's; INVALID_TIME, the picture's own.
 	void DrawOverlays(ID3D11Texture2D* pBackBuffer, HRESULT& hr, REFERENCE_TIME rtSubtitles = INVALID_TIME);
 
@@ -1041,6 +1117,7 @@ public:
 	// Settings
 	void Configure(const Settings_t& config) override;
 	void FilmStarts() override;
+	void PicturesStart() override { m_bCountsStart = true; }
 
 	void SetRotation(int value) override;
 	void SetStereo3dTransform(int value) override;
@@ -1065,6 +1142,13 @@ private:
 	HRESULT UpdateConvertColorShader();
 	void UpdateBitmapShader();
 
+	bool UseShaderVPRotation() const;
+	bool PictureOnItsSide() const { return m_iRotation == 90 || m_iRotation == 270; }
+	// The source's size as the picture leaves the processor's first turn, which has it upright already.
+	CSize VPOutputSourceSize() const
+	{
+		return PictureOnItsSide() ? CSize(m_srcRectHeight, m_srcRectWidth) : CSize(m_srcRectWidth, m_srcRectHeight);
+	}
 	HRESULT D3D11VPPass(ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect, const bool second);
 	HRESULT ConvertColorPass(ID3D11Texture2D* pRenderTarget);
 	HRESULT ResizeShaderPass(const Tex2D_t& Tex, ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect, const int rotation);

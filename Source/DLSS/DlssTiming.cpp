@@ -142,7 +142,7 @@ void CNRWorkingSize::Again()
 	Begin(true);
 }
 
-bool CNRWorkingSize::Add(const double spanMs, const double networkMs, const double madeMs, const unsigned lost)
+bool CNRWorkingSize::Add(const double spanMs, const double networkMs, const double madeMs, const unsigned lost, const unsigned shortOf)
 {
 	if (m_bSettled || !m_w || !m_h) {
 		return false;
@@ -150,10 +150,12 @@ bool CNRWorkingSize::Add(const double spanMs, const double networkMs, const doub
 	if (m_skip > 0) {
 		m_skip--;
 		m_lostBefore = lost;
+		m_shortBefore = shortOf;
 		return false;
 	}
-	if (lost < m_lostBefore) {
+	if (lost < m_lostBefore || shortOf < m_shortBefore) {
 		m_lostBefore = lost;   // counted from nought again, after a seek
+		m_shortBefore = shortOf;
 		Look();
 	}
 	if (spanMs > 0) {
@@ -168,14 +170,15 @@ bool CNRWorkingSize::Add(const double spanMs, const double networkMs, const doub
 
 	const unsigned gone = lost - m_lostBefore;
 	const bool bLoses = gone >= 2 && gone * kLostIn > m_count + gone;
+	const bool bShort = (shortOf - m_shortBefore) * kShortIn > (unsigned)m_count;
 	const double network = MedianOf(m_network), span = MedianOf(m_span);
 	int want = m_percent;
 	if (network > 0 && span > 0) {
 		const double rate = network / MPixels(m_w, m_h, m_percent);
 		const double others = std::max(span - network, 0.0) + kLeadMs + std::max(madeMs, 0.0);
 		const int fit = Fit(rate, others, m_frameMs, m_w, m_h);
-		if (bLoses) {
-			want = std::min(fit, m_percent - kStep);
+		if (bLoses || (bShort && fit < m_percent)) {
+			want = bLoses ? std::min(fit, m_percent - kStep) : fit;
 			const std::lock_guard hold(s_nrKnown.lock);   // at its full clock: what it takes is known
 			s_nrKnown.msPerMPixel = rate;
 			s_nrKnown.othersMs = others;
@@ -189,6 +192,7 @@ bool CNRWorkingSize::Add(const double spanMs, const double networkMs, const doub
 	const bool bChange = want != m_percent && m_changes < kChanges;
 	m_bRaise = false;
 	m_lostBefore = lost;
+	m_shortBefore = shortOf;
 	Look();
 	if (bChange) {
 		m_percent = want;
@@ -308,7 +312,6 @@ void CRenderAhead::Reset()
 	m_latency.Reset();
 	m_aheadMs = 0;
 	m_ahead.store(0, std::memory_order_relaxed);
-	m_late = 0;
 }
 
 void CRenderAhead::AddLatency(double latencyMs, double presentLeadMs, double frameMs)
@@ -399,7 +402,9 @@ void CPresentSchedule::Reset()
 	const int cadenceSlips = m_cadenceSlips;
 	const unsigned timesOffGrid = m_timesOffGrid;
 	const int fgAsked = m_fgAsked, fgTimes = m_fgTimes;
+	const Counts counts = m_counts;
 	*this = CPresentSchedule();
+	m_counts = counts;
 	m_cadenceSlips = cadenceSlips;
 	m_timesOffGrid = timesOffGrid;
 	SetFrameGeneration(fgAsked, fgTimes);
@@ -464,7 +469,8 @@ double CPresentSchedule::FrameDelayMs() const
 	return m_bFgLocked ? m_fgDelta / TicksPerMs() : 0.0;
 }
 
-int CPresentSchedule::ChooseFrames(const long long tickNow, const long long tickStamp, const double frameMs, Plan* out, const int max)
+int CPresentSchedule::ChooseFrames(const long long tickNow, const long long tickStamp, const double frameMs, Plan* out, const int max,
+	const long long tickDrawn)
 {
 	m_fgHeldInterval = 0;
 	// Nothing to do until Choose has settled the film, and nothing for a film with a picture
@@ -520,7 +526,7 @@ int CPresentSchedule::ChooseFrames(const long long tickNow, const long long tick
 	m_bFgSlipsOwed = pattern > 0 && std::abs(slots * pattern - std::round(slots * pattern)) >= kSlipsOften;
 	if (pattern > 0 && m_fgGlide == 0 && std::abs(m_fgDelta - m_fgHome) > kFgSlip * notch) {
 		m_fgGlide = m_fgDelta > m_fgHome ? -notch : notch;
-		m_fgSlips++;
+		m_counts.fgSlips++;
 	}
 	if (m_fgGlide != 0) {
 		// A hiccup, interpolated: the pictures made on the way take the refresh more or less.
@@ -536,18 +542,23 @@ int CPresentSchedule::ChooseFrames(const long long tickNow, const long long tick
 	}
 	const double callPhase = std::min(kCallPhase * m_period, kCallPhaseMaxMs * TicksPerMs());
 	const double guard = std::min(kGuardPhase * m_period, kGuardMaxMs * TicksPerMs());
-	const long long first = (long long)std::ceil(RefreshIndex(tickNow + (long long)guard)) + m_depth;
+	// None before the GPU is done with the picture that ends the interval, which the first of them waits for.
+	// Planned by the clock alone, those whose refresh went by meanwhile were presented all the same, late,
+	// each holding the next up: a film once behind had its queue of frames full, a refresh shown a refresh
+	// late for each, and no way back, on a GPU that had the time for all of them (an RTX 4060 held to 600 MHz:
+	// 44 frames a second with one in two short, and 60 with none in another run of the same).
+	const long long first = (long long)std::ceil(RefreshIndex(std::max(tickNow, tickDrawn) + (long long)guard)) + m_depth;
 	// A refresh this near a drawn picture's time shows it as it was drawn. A share of a refresh
 	// too: at 240 Hz 0.05 of a frame is half a refresh, and the same picture twice.
 	const double asDrawn = std::min(0.05 * span, 0.12 * m_period * m_fgEvery);
 	const int queue = FrameQueue();
 	// Off their refreshes for long enough: so many left out, or the first held that much longer.
 	int leaveOut = 0, hold = 0;
-	if (m_fgOffBy != 0 && (int)(m_fgOffLast - m_fgOffFirst) >= m_fgOffNeeded) {
+	if (m_fgOffBy != 0 && (m_bFgOffNow || (int)(m_fgOffLast - m_fgOffFirst) >= m_fgOffNeeded)) {
 		leaveOut = std::clamp(m_fgOffBy, 0, 3);
 		hold = queue > 0 ? std::clamp(-m_fgOffBy, 0, 3) : 0;
 		m_fgOffBy = 0;
-		m_fgOffNeeded = std::min(2 * m_fgOffNeeded, kFgOffMost);
+		m_fgOffNeeded = m_bFgOffNow ? m_fgOffNeeded : std::min(2 * m_fgOffNeeded, kFgOffMost);
 		m_bFgOnTime = false;
 		m_fgWaits = 0;
 		if (m_bFgDepthLowered) {
@@ -556,7 +567,12 @@ int CPresentSchedule::ChooseFrames(const long long tickNow, const long long tick
 		}
 		m_fgSeenFrom = m_lastPresentId + 2;   // the one held from the interval before goes first
 	}
+	m_bFgOffNow = false;
 	int skipped = 0;   // of those left out, not yet in an interval
+	// And the frames left out for want of time give the late ones back as many refreshes: counted in the
+	// interval of the next, as where none is late, they kept them as late as they were.
+	const int behind = std::clamp(m_fgOffBy, 0, 3);
+	int caught = 0;
 	// When a frame for refresh r is presented, and how long after the one before it. DXGI counts
 	// four refreshes at most. As many refreshes ahead of its own as frames wait, and one; where they
 	// are not on every refresh, once the frame that many before it, and one, is on the screen, the
@@ -584,13 +600,18 @@ int CPresentSchedule::ChooseFrames(const long long tickNow, const long long tick
 	};
 	int n = 0;
 	long long last = m_lastRefresh;
+	const unsigned lateBefore = m_counts.fgLate;
 	// Refresh r given the frame of t, the film's moment on it tau.
 	const auto give = [&](const long long r, const double tau, const double t) {
 		last = r;
 		if (r < first) {
 			// Its refresh can no longer be had: what it would have shown is left out.
 			if (m_sinceFlush >= kSettling) {
-				m_fgLate++;
+				m_counts.fgLate++;
+			}
+			if (caught < behind && !bApart) {
+				caught++;
+				skipped++;
 			}
 			return;
 		}
@@ -599,7 +620,7 @@ int CPresentSchedule::ChooseFrames(const long long tickNow, const long long tick
 			skipped++;
 			// Refreshes apart, the one before is held one less instead, and none is left out.
 			if (!bApart || r - m_fgPrev - skipped < 1) {
-				m_fgLate++;
+				m_counts.fgLate++;
 				return;
 			}
 		}
@@ -645,13 +666,23 @@ int CPresentSchedule::ChooseFrames(const long long tickNow, const long long tick
 				: tau <= (double)m_lastDue + asDrawn ? 0.0 : (tau - (double)m_lastDue) / span);
 		}
 	}
+	if (caught > 0) {
+		m_fgOffBy -= caught;
+		m_fgOffRecent[0] = m_fgOffRecent[1] = m_fgOffRecent[2] = m_fgOffBy;
+		m_fgSeenFrom = m_lastPresentId + 2;
+	}
 	// The step goes by the pictures drawn, whatever was shown for them.
 	m_lastDue = tickDue;
 	m_lastRefresh = last;
 	m_lastGap = 0;
 	m_dropRun = 0;
 	if (n == 0) {
-		// Every refresh it had has passed: it is shown on the first it can, as Choose would.
+		// Every refresh it had has passed: it is shown on the first it can, as Choose would. Behind by more
+		// than its own interval, the picture before having taken a refresh past it, it had none to lose and
+		// nothing said so: a frame short, or the film goes on with none made and nobody the wiser.
+		if (m_counts.fgLate == lateBefore && m_sinceFlush >= kSettling) {
+			m_counts.fgLate++;
+		}
 		Plan& p = out[n++];
 		p = Plan();
 		p.bValid = true;
@@ -914,7 +945,7 @@ int CPresentSchedule::Seen(unsigned lastPresent, const DXGI_FRAME_STATISTICS& st
 		// follow one another, as it was.
 		if (shown.bFrame && shown.bCounted && shownOn > shown.refresh) {
 			for (int k = 0; k < i; k++) {
-				m_late += m_pending[k].bFrame && m_pending[k].bCounted ? 1 : 0;
+				m_counts.late += m_pending[k].bFrame && m_pending[k].bCounted ? 1 : 0;
 			}
 		}
 		// A picture the one after it took the place of, and the late one. Never having been named is
@@ -922,7 +953,7 @@ int CPresentSchedule::Seen(unsigned lastPresent, const DXGI_FRAME_STATISTICS& st
 		// refreshes of 60 Hz can come and go in between.
 		for (int k = 0; k < i; k++) {
 			if (m_pending[k].bReplaceable && m_pending[k].bMissed && m_pending[k].bCounted) {
-				m_late++;
+				m_counts.late++;
 				if (m_pending[k].bReady) {
 					LateReady(m_pending[k].refresh);
 				}
@@ -934,7 +965,7 @@ int CPresentSchedule::Seen(unsigned lastPresent, const DXGI_FRAME_STATISTICS& st
 		m_bShownKnown = true;
 		m_shownOffsetMs = (double)(RefreshTime(shownOn) - shown.tickDue) / TicksPerMs();
 		if (shownOn > shown.refresh && shown.bCounted) {
-			m_late++;
+			m_counts.late++;
 			if (shown.bReady) {
 				LateReady(shownOn);
 			}
@@ -1000,7 +1031,12 @@ CPresentSchedule::Plan CPresentSchedule::Choose(long long tickNow, long long tic
 	// Watched only where slips come often enough to be seen (kSlipsOften): a slip a film at
 	// the screen's own rate owes once an hour goes where it falls.
 	const bool bWholeSlips = bWholeStep && std::abs(perFrame - (double)whole) >= kSlipsOften;
-	m_bSlipCadence = m_cadenceSlips != CadenceSlipsWhereTheyFall && (bWholeSlips || bNear32);
+	const bool bSlipCadence = m_cadenceSlips != CadenceSlipsWhereTheyFall && (bWholeSlips || bNear32);
+	m_slipRun = bSlipCadence != m_bSlipCadence ? m_slipRun + 1 : 0;
+	if (m_slipRun >= (bSlipCadence ? kSlipsSure : kSlipsGone) || m_cadenceSlips == CadenceSlipsWhereTheyFall) {
+		m_bSlipCadence = bSlipCadence;
+		m_slipRun = 0;
+	}
 	if (m_bLast && bWholeStep) {
 		// The step is kept while the picture stays within reach of its own time.
 		refresh = m_lastRefresh + whole;
@@ -1138,7 +1174,7 @@ CPresentSchedule::Plan CPresentSchedule::Choose(long long tickNow, long long tic
 		// The pictures a film loses as it starts are the price of starting on time and
 		// are not what the count is for: it says what happened while it played.
 		if (m_sinceFlush >= kSettling) {
-			m_dropped++;
+			m_counts.dropped++;
 		}
 		return plan;
 	}
@@ -1156,6 +1192,27 @@ CPresentSchedule::Plan CPresentSchedule::Choose(long long tickNow, long long tic
 		plan.bSlipOnCut = bSlipOnCut;
 	}
 	return plan;
+}
+
+bool CPresentSchedule::Gone(const long long tickNow, const long long tickStamp, const double frameMs) const
+{
+	if (!Ready(tickNow) || frameMs <= 0 || !m_bLast || m_sinceFlush < kSettling) {
+		return false;
+	}
+	const double guard = std::min(kGuardPhase * m_period, kGuardMaxMs * TicksPerMs());
+	const long long first = (long long)std::ceil(RefreshIndex(tickNow + (long long)guard)) + m_depth;
+	const double perFrame = frameMs * TicksPerMs() / m_period, x = RefreshIndex(tickStamp);
+	// The refresh Choose would plan for it, if it can still be had: a film at the screen's own rate is kept to
+	// its step up to kRelock of a refresh from its time, further than what makes a picture late.
+	const long long whole = std::llround(perFrame), nearest = (long long)std::floor(x + 0.5);
+	const bool bWholeStep = whole >= 1 && std::abs(perFrame - (double)whole) < 0.02;
+	if (bWholeStep && (double)(m_lastRefresh + whole) - x > kRelock && std::max(m_lastRefresh + 1, nearest) >= m_lastRefresh + whole) {
+		return true;
+	}
+	if (first <= (bWholeStep ? m_lastRefresh + whole : std::max(m_lastRefresh + 1, nearest))) {
+		return false;
+	}
+	return (double)first - x > std::max(0.5, perFrame / 2);   // bBehindDrop's
 }
 
 void CPresentSchedule::ApplyCut(Plan& plan, const bool bCut)
@@ -1184,8 +1241,8 @@ void CPresentSchedule::ApplyCut(Plan& plan, const bool bCut)
 		m_bSlipWaiting = false;
 		m_dropRun++;
 		if (m_sinceFlush >= kSettling) {
-			m_dropped++;
-			m_slipsOnCut++;
+			m_counts.dropped++;
+			m_counts.slipsOnCut++;
 		}
 	}
 }
@@ -1224,6 +1281,19 @@ CPresentSchedule::Plan CPresentSchedule::MadePlan(const long long tickNow, const
 	made.tickDue = m_lastDue + (long long)(t * span);
 	made.tickStamp = made.tickDue;
 	return made;
+}
+
+double CPresentSchedule::MadeRoomMs(const double frameMs) const
+{
+	if (!m_bClock || m_period <= 0 || frameMs <= 0) {
+		return 0.0;
+	}
+	const double periodMs = m_period / TicksPerMs();
+	const double perFrame = frameMs / periodMs;
+	// The refreshes the picture before the slip keeps, the one the slip adds, and, made on a 3 of a
+	// 3:2 cadence, one more than that.
+	const double held = std::abs(perFrame - std::round(perFrame)) < 0.02 ? std::round(perFrame) : std::ceil(perFrame);
+	return (held + 1.0) * periodMs - std::min(kCallPhase * periodMs, kCallPhaseMaxMs) - std::min(kGuardPhase * periodMs, kGuardMaxMs);
 }
 
 long long CPresentSchedule::ReadyBy(const Plan& plan) const
@@ -1278,14 +1348,14 @@ bool CPresentSchedule::FlipsStuck()
 void CPresentSchedule::LeftOut()
 {
 	if (m_sinceFlush >= kSettling) {
-		m_dropped++;
+		m_counts.dropped++;
 	}
 }
 
 void CPresentSchedule::MadeLate()
 {
 	if (m_sinceFlush >= kSettling) {
-		m_madeLate++;
+		m_counts.madeLate++;
 	}
 }
 
@@ -1295,7 +1365,7 @@ void CPresentSchedule::Presented(unsigned presentId, const Plan& plan, long long
 	if (plan.bFrame) {
 		// The frame generation's: ChooseFrames keeps the step by the drawn pictures itself.
 		if (bSettled && plan.t > 0.0f && plan.t < 1.0f) {
-			m_fgMade++;
+			m_counts.fgMade++;
 		}
 		if (m_depth > 0 && m_bFgOnTime) {
 			m_fgWaits = std::max(0, m_fgWaits + (msInside > 0.2 * m_period / TicksPerMs() ? 1 : -1));
@@ -1311,15 +1381,15 @@ void CPresentSchedule::Presented(unsigned presentId, const Plan& plan, long long
 		// A made picture between two drawn ones: on the screen like any, but the step, the
 		// cadence and the counts go by the drawn pictures alone.
 		if (bSettled) {
-			m_madeShown++;
+			m_counts.madeShown++;
 		}
 	} else {
 		if (plan.bRepeat && bSettled && !plan.bSlipOnCut && !plan.bSlipForced) {
-			m_repeated++;
+			m_counts.repeated++;
 		}
 		if (bSettled) {
-			m_slipsOnCut += plan.bSlipOnCut ? 1 : 0;
-			m_slipsForced += plan.bSlipForced ? 1 : 0;
+			m_counts.slipsOnCut += plan.bSlipOnCut ? 1 : 0;
+			m_counts.slipsForced += plan.bSlipForced ? 1 : 0;
 		}
 		m_lastGap = m_bLast ? plan.refresh - m_lastRefresh : 0;
 		if (m_lastGap == 4 && plan.bSlipForced) {
@@ -1359,7 +1429,7 @@ void CPresentSchedule::Presented(unsigned presentId, const Plan& plan, long long
 			m_lastRefresh = shownOn;
 			m_lastGap = 0; // the cadence is found again from the nearest refresh
 			if (bSettled) {
-				m_late++;
+				m_counts.late++;
 			}
 		}
 	}

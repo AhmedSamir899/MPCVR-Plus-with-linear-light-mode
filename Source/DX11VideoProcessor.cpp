@@ -405,9 +405,12 @@ HRESULT CDX11VideoProcessor::TextureResizeShader(
 		return hr;
 	}
 
+	// The scales are the source's own two ways: on its side, its width becomes the height.
+	const bool bOnItsSide = iRotation == 90 || iRotation == 270;
 	const FLOAT constants[][4] = {
 		{(float)Tex.desc.Width, (float)Tex.desc.Height, 1.0f / Tex.desc.Width, 1.0f / Tex.desc.Height},
-		{(float)srcRect.Width() / dstRect.Width(), (float)srcRect.Height() / dstRect.Height(), 0, 0}
+		{(float)srcRect.Width() / (bOnItsSide ? dstRect.Height() : dstRect.Width()),
+			(float)srcRect.Height() / (bOnItsSide ? dstRect.Width() : dstRect.Height()), 0, 0}
 	};
 
 	D3D11_MAPPED_SUBRESOURCE mr;
@@ -793,6 +796,7 @@ void CDX11VideoProcessor::ReleaseVP()
 	m_GridDeblock.Forget(); // another film, another grid
 	m_bGridRead = false;
 	m_TexConvertOutput.Release();
+	m_TexVPRotation.Release();
 	m_TexResize.Release();
 	m_TexsPostScale.Release();
 	ReleaseDlssNRTextures(true);
@@ -845,7 +849,7 @@ void CDX11VideoProcessor::ReleaseDevice()
 	m_bDlssSRActive = false;
 	m_bDlaaAfterActive = false;
 	m_DlssStageTimes.Release();
-	m_NRSpan.Release();
+	m_DrawSpan.Release();
 	m_pVPTimingProbe.Release();
 	m_PictureDone.Release();
 	CadenceRelease();
@@ -2723,6 +2727,12 @@ HRESULT CDX11VideoProcessor::InitializeD3D11VP(const FmtConvParams_t& params, co
 		return hr;
 	}
 
+	// Reapply the rotation after every VP rebuild, including a change of chroma mode.
+	m_D3D11VP.SetRotation(static_cast<D3D11_VIDEO_PROCESSOR_ROTATION>(UseShaderVPRotation() ? 0 : m_iRotation / 90));
+	if (!UseShaderVPRotation()) {
+		m_TexVPRotation.Release();
+	}
+
 	// A processor that keeps its own chroma may put it beside its place: its planes are then
 	// written by us too, the chroma moved the other way.
 	UpdateVPChromaBack(params, deinterlacing, bHdrPassthrough);
@@ -2957,6 +2967,52 @@ BOOL CDX11VideoProcessor::GetAlignmentSize(const CMediaType& mt, SIZE& Size)
 	return FALSE;
 }
 
+void CDX11VideoProcessor::LeftOutUndrawn(const REFERENCE_TIME rtStart)
+{
+	m_PresentSchedule.LeftOut();
+	if (m_PacingTrace.Enabled()) {
+		CPacingTrace::Picture traced;
+		traced.rtStart = rtStart;
+		traced.tickSample = traced.tickDrawn = (long long)m_tickSampleStart;
+		traced.flags = CPacingTrace::Skipped | CPacingTrace::Scheduled;
+		m_PacingTrace.Add(traced);
+	}
+}
+
+// A picture too late for its refresh is drawn all the same, for what keeps a history of the film, and left out
+// (Render). Where it is the GPU that is behind, that is what keeps it behind: a 60 fps film whose pictures took
+// 24 ms on an RTX 4060 held to 600 MHz had eight in nine drawn for nothing, 13 of them shown a second where the
+// GPU had the time for 41, the one shown waiting 180 ms behind the others. So while the GPU is still at the
+// picture before, a sample that would be left out is not drawn at all. The GPU idle, it is something else
+// that is late, and the schedule's own rules hold (CPresentSchedule::kMaxDropRun).
+//
+// Not one that could not be drawn in time, as the times of those before have it: that gave 30 a second where
+// the GPU had the time for 41, and with DLSS 5 NR, which draws one picture as the next one starts, 15 of 18.
+bool CDX11VideoProcessor::LeaveUndrawn(const REFERENCE_TIME rtStart)
+{
+	if (!m_bScheduled || !m_bDlssRenderAhead || m_bDoubleFrames || m_bFgHeld || FgEvery() > 0
+			|| m_pFilter->m_filterState != State_Running || m_pFilter->m_bClockStalled || m_pFilter->m_Stepping) {
+		m_undrawnRun = 0;
+		return false;
+	}
+	m_PictureDone.Done(m_pDeviceContext);
+	CRefTime rtNow;
+	const double frameMs = m_pFilter->m_FrameStats.GetAverageFrameDuration() / 10000.0;
+	if (!m_PictureDone.Pending() || FAILED(m_pFilter->StreamTime(rtNow))) {
+		m_undrawnRun = 0;
+		return false;
+	}
+	const long long tickNow = (long long)GetPreciseTick();
+	const long long tickDue = tickNow + (long long)((double)(rtStart + m_rtVideoDelay - rtNow) * GetPreciseTicksPerSecond() / 10000000.0);
+	// Never more than a second of the film in a row, whatever the GPU does: the screen moves.
+	if (!m_PresentSchedule.Gone(tickNow, tickDue, frameMs) || ++m_undrawnRun * frameMs > 1000.0) {
+		m_undrawnRun = 0;
+		return false;
+	}
+	LeftOutUndrawn(rtStart);
+	return true;
+}
+
 HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
 {
 	m_tickSampleStart = GetPreciseTick(); // render ahead measures the sample from here
@@ -2977,16 +3033,13 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
 	if (m_bSkipNextSample) {
 		m_bSkipNextSample = false;
 		if (m_bScheduled && m_pFilter->m_filterState == State_Running && !m_pFilter->m_bClockStalled && !m_pFilter->m_Stepping) {
-			m_PresentSchedule.LeftOut();
-			if (m_PacingTrace.Enabled()) {
-				CPacingTrace::Picture traced;
-				traced.rtStart = rtStart;
-				traced.tickSample = traced.tickDrawn = (long long)m_tickSampleStart;
-				traced.flags = CPacingTrace::Skipped | CPacingTrace::Scheduled;
-				m_PacingTrace.Add(traced);
-			}
+			LeftOutUndrawn(rtStart);
 			return S_FALSE;
 		}
+	}
+
+	if (LeaveUndrawn(rtStart)) {
+		return S_FALSE;
 	}
 
 	// The picture's GPU steps are timed from here, so that the chroma pre-pass, which
@@ -2996,13 +3049,13 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
 		m_DlssStageTimes.BeginFrame(m_pDevice, m_pDeviceContext, rtStart);
 	}
 
-	if (NRSizeWatched()) {
-		m_NRSpan.Begin(m_pDevice, m_pDeviceContext);
+	if (DrawSpanWatched()) {
+		m_DrawSpan.Begin(m_pDevice, m_pDeviceContext);
 	}
 
 	HRESULT hr = CopySample(pSample);
 	if (FAILED(hr)) {
-		m_NRSpan.End(m_pDeviceContext);
+		m_DrawSpan.End(m_pDeviceContext);
 		m_DlssStageTimes.EndFrame(m_pDeviceContext);
 		m_RenderStats.failed++;
 		return hr;
@@ -3010,7 +3063,13 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
 
 	// always Render(1) a frame after CopySample()
 	hr = Render(1, rtStart);
+	if (DrawSpanWatched()) {
+		if (const double ms = m_DrawSpan.Read(m_pDeviceContext); ms > 0) {
+			m_dDrawSpanMs = m_dNRSpanMs = ms;
+		}
+	}
 	WatchNRWorkingSize();
+	FgAskAgain();
 	if (FAILED(hr)) {
 	}
 	m_pFilter->m_DrawStats.Add(GetPreciseTick());
@@ -3743,7 +3802,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 	CadenceAfterDraw(pDrawTarget, field && frameStartTime != INVALID_TIME);
 
 	m_DlssStageTimes.EndFrame(m_pDeviceContext);   // nothing to do when no set is open
-	m_NRSpan.End(m_pDeviceContext);                // nor here
+	m_DrawSpan.End(m_pDeviceContext);                // nor here
 
 	DrawOverlays(pDrawTarget, hr);
 
@@ -3843,6 +3902,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 				(double)(plan.tickDue - plan.tickWanted) / ticksPerMs,
 				m_pFilter->m_FrameStats.GetAverageFrameDuration() / 10000.0);
 		}
+		MarkPictureSubmitted();   // whether the GPU is still at it as the next one comes (LeaveUndrawn)
 		m_tickOnScreen = 0;
 		if (bTrace) {
 			ReadShownForTrace(traced.after);
@@ -3874,7 +3934,9 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 
 	if (plan.bValid) {
 		// Only the first picture of a sample is started early; a second field follows it.
-		WaitForScheduledPresent(plan, field == 1 && !m_bCadenceMadeQueued);
+		const bool bOwnTime = field == 1 && !m_bCadenceMadeQueued && !m_bCadenceUnseen;
+		CadenceTimeUnseen(plan.tickCall);
+		WaitForScheduledPresent(plan, bOwnTime);
 		// A cadence slip waiting for a cut: this picture is one or it is not, which the
 		// GPU has said by now if it is done with it. A cut takes the slip -- the refresh
 		// more, or the picture less at a film's own rate.
@@ -3947,6 +4009,9 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 		// Where it will be on the screen against where its time is: the offset that
 		// matters, known before it happens.
 		m_rtScheduledOffset = (REFERENCE_TIME)((double)(plan.tickRefresh - plan.tickDue) * 10000000.0 / GetPreciseTicksPerSecond());
+		if (SUCCEEDED(hr)) {
+			CadenceTimeUnseen(0);
+		}
 	}
 
 	if (bTrace) {
@@ -4028,6 +4093,11 @@ void CDX11VideoProcessor::UpdateTexures()
 
 	m_bVPPreEnlarged = false;
 	if (m_D3D11VP.IsReady()) {
+		// Already turned for the stages after the processor: a picture on its side is written upright.
+		// In a texture lying as the source does it was squeezed, and the shaders then enlarged that:
+		// 41.3 dB from the picture unturned and turned after, where it is now the same to the last
+		// level (playback_test --rotate).
+		const CSize sourceSize = VPOutputSourceSize();
 		// With DLSS active the hardware VP must not upscale: the network is meant
 		// to run at source resolution, and letting the VP scale first would both
 		// cost far more and defeat the point.
@@ -4036,13 +4106,13 @@ void CDX11VideoProcessor::UpdateTexures()
 			CSize texsize = m_videoRect.Size();
 			hr = m_TexConvertOutput.CheckCreate(m_pDevice, m_D3D11OutputFmt, texsize.cx, texsize.cy, Tex2D_DefaultShaderRTarget);
 			if (FAILED(hr)) {
-				hr = m_TexConvertOutput.CheckCreate(m_pDevice, m_D3D11OutputFmt, m_srcRectWidth, m_srcRectHeight, Tex2D_DefaultShaderRTarget);
+				hr = m_TexConvertOutput.CheckCreate(m_pDevice, m_D3D11OutputFmt, sourceSize.cx, sourceSize.cy, Tex2D_DefaultShaderRTarget);
 			}
 		} else {
 			// The source's size, or a little more for RTX Video HDR (VPConvertTexSize).
 			const CSize convertSize = VPConvertTexSize();
 			hr = m_TexConvertOutput.CheckCreate(m_pDevice, m_D3D11OutputFmt, convertSize.cx, convertSize.cy, Tex2D_DefaultShaderRTarget);
-			m_bVPPreEnlarged = SUCCEEDED(hr) && (convertSize.cx != (LONG)m_srcRectWidth || convertSize.cy != (LONG)m_srcRectHeight);
+			m_bVPPreEnlarged = SUCCEEDED(hr) && convertSize != sourceSize;
 		}
 	}
 	else {
@@ -4233,8 +4303,47 @@ void CDX11VideoProcessor::UpdateBitmapShader()
 	}
 }
 
+bool CDX11VideoProcessor::UseShaderVPRotation() const
+{
+	// A rotated AYUV pre-pass picture is corrupted on NVIDIA's VP. Keep the
+	// pre-pass and the VP (including RTX Video HDR), but turn the RGB result.
+	//
+	// Whatever it is given, and not AYUV alone: turning a 4:2:0 picture it puts the chroma
+	// elsewhere than it does unturned, so that the chroma moved against that (VPChromaPlace.h)
+	// went the wrong way: Cb and Cr 45.0 to 49.1 dB from the film's, 54.9 unturned.
+	return m_VendorId == PCIV_NVIDIA && m_iRotation != 0;
+}
+
 HRESULT CDX11VideoProcessor::D3D11VPPass(ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect, const bool second)
 {
+	if (UseShaderVPRotation()) {
+		const LONG width = PictureOnItsSide() ? dstRect.Height() : dstRect.Width();
+		const LONG height = PictureOnItsSide() ? dstRect.Width() : dstRect.Height();
+		if (width <= 0 || height <= 0) {
+			return E_INVALIDARG;
+		}
+		D3D11_TEXTURE2D_DESC desc = {};
+		pRenderTarget->GetDesc(&desc);
+		HRESULT hr = m_TexVPRotation.CheckCreate(m_pDevice, desc.Format, width, height, Tex2D_DefaultShaderRTarget);
+		if (FAILED(hr)) {
+			return hr;
+		}
+		const CRect unrotated(0, 0, width, height);
+		hr = m_D3D11VP.SetRectangles(srcRect, unrotated);
+		if (SUCCEEDED(hr)) {
+			hr = m_D3D11VP.Process(m_TexVPRotation.pTexture, m_SampleFormat, second);
+		}
+		if (FAILED(hr)) {
+			return hr;
+		}
+		// A point-sampled 1:1 turn: the VP still performs any requested scaling,
+		// and all following stages see the same orientation as a normal VP pass.
+		hr = TextureCopyRect(m_TexVPRotation, pRenderTarget, unrotated, dstRect, m_pPS_Simple, nullptr, m_iRotation, false);
+		ID3D11ShaderResourceView* nullSRV = nullptr;
+		m_pDeviceContext->PSSetShaderResources(0, 1, &nullSRV);
+		return hr;
+	}
+
 	HRESULT hr = m_D3D11VP.SetRectangles(srcRect, dstRect);
 
 	hr = m_D3D11VP.Process(pRenderTarget, m_SampleFormat, second);
@@ -4353,7 +4462,11 @@ HRESULT CDX11VideoProcessor::ResizeShaderPass(const Tex2D_t& Tex, ID3D11Texture2
 		D3D11_TEXTURE2D_DESC desc;
 		pRenderTarget->GetDesc(&desc);
 
-		if (resizerX == resizerY) {
+		// A shader that resizes both ways at once is the X one and the Y one both. A picture on
+		// its side takes the Y one twice, whatever it is, and was then resized one way only, the
+		// other left to the nearest pixel (playback_test --rotate: 44.3 dB from the picture
+		// enlarged and turned after).
+		if (resizerX == resizerY && (resizerX == m_pShaderUpscaleX.p || resizerX == m_pShaderDownscaleX.p)) {
 			// one pass resize
 			hr = TextureResizeShader(Tex, pRenderTarget, srcRect, dstRect, resizerX, rotation, m_bFlip);
 			DLogIf(FAILED(hr), L"CDX11VideoProcessor::ResizeShaderPass() : failed with error {}", HR2Str(hr));
@@ -5692,9 +5805,17 @@ void CDX11VideoProcessor::Configure(const Settings_t& config)
 
 void CDX11VideoProcessor::SetRotation(int value)
 {
+	const bool wasOnItsSide = PictureOnItsSide();
 	m_iRotation = value;
 	if (m_D3D11VP.IsReady()) {
-		m_D3D11VP.SetRotation(static_cast<D3D11_VIDEO_PROCESSOR_ROTATION>(value / 90));
+		const bool shaderRotation = UseShaderVPRotation();
+		m_D3D11VP.SetRotation(static_cast<D3D11_VIDEO_PROCESSOR_ROTATION>(shaderRotation ? 0 : value / 90));
+		if (!shaderRotation) {
+			m_TexVPRotation.Release();
+		}
+		if (PictureOnItsSide() != wasOnItsSide) {
+			UpdateTexures();
+		}
 	}
 }
 
@@ -5722,6 +5843,12 @@ void CDX11VideoProcessor::Flush()
 	m_bSkipNextSample = false;
 	m_PresentSchedule.Flush();
 	CadenceReset();
+	// Another place in the film: what had no time for the one before is asked again, so many times.
+	if (m_bFgStopped && m_fgAskedAgain < kFgAskAgain) {
+		m_bFgStopped = false;
+		m_fgAskedAgain++;
+	}
+	m_cadenceRefusedRun = 0;
 	if (m_PacingTrace.Enabled()) {
 		m_PacingTrace.Note(L"flush");
 	}
@@ -5837,13 +5964,6 @@ void CDX11VideoProcessor::UpdateStatsPresent()
 	DXGI_SWAP_CHAIN_DESC1 swapchain_desc;
 	if (m_pDXGISwapChain1 && S_OK == m_pDXGISwapChain1->GetDesc1(&swapchain_desc)) {
 		m_strStatsPresent.assign(L"\nSwap chain    : ");
-		if (m_nSwapChainResizeFailed) {
-			m_strStatsPresent.append(std::format(L"rebuilt after {} refused resize(s), ", m_nSwapChainResizeFailed));
-		}
-		if (m_nSwapChainRenewed) {
-			m_strStatsPresent.append(std::format(L"renewed {} time(s) for skipped flips{}, ", m_nSwapChainRenewed,
-				m_bSwapChainRenewGivenUp ? L" (no longer)" : L""));
-		}
 		switch (swapchain_desc.SwapEffect) {
 		case DXGI_SWAP_EFFECT_DISCARD:
 			m_strStatsPresent.append(L"Discard");
@@ -5863,22 +5983,24 @@ void CDX11VideoProcessor::UpdateStatsPresent()
 		// How many pictures it can hold decides whether a heavy chain waits a refresh
 		// before it can draw the next (InitSwapChain, MPCVR_SWAPCHAIN_BUFFERS).
 		m_strStatsPresent += std::format(L", {} buffers", swapchain_desc.BufferCount);
+		// What it had to be made again for, on lines of their own under it: the resizes DXGI refused, and
+		// the flips Windows held back at 23.976Hz (RenewSwapChainIfStuck).
+		if (m_nSwapChainResizeFailed) {
+			m_strStatsPresent += std::format(L"\n{:16}rebuilt, {} resize{} refused", L"", m_nSwapChainResizeFailed, m_nSwapChainResizeFailed > 1 ? L"s" : L"");
+		}
+		if (m_nSwapChainRenewed) {
+			m_strStatsPresent += std::format(L"\n{:16}repaired {} time{} (23Hz stutter){}", L"", m_nSwapChainRenewed, m_nSwapChainRenewed > 1 ? L"s" : L"",
+				m_bSwapChainRenewGivenUp ? L", no longer tried" : L"");
+		}
 
 		// With render ahead the two settings below are not what times a Present: with a
 		// flip model each picture is given a refresh, without one it is held to its time.
 		if (m_bDlssRenderAhead) {
 			if (swapchain_desc.SwapEffect != DXGI_SWAP_EFFECT_DISCARD
 					&& swapchain_desc.SwapEffect != DXGI_SWAP_EFFECT_SEQUENTIAL) {
+				// What becomes of the hiccups is the Hiccups line's: said here as well, "hiccups
+				// hidden/interpolated" stood over a line that counted them.
 				m_strStatsPresent.append(L"\nFrame sync    : a refresh chosen for each picture");
-				// Where the cadence slips (iCadenceSlips), within the 80 columns of the rules: the
-				// pipeline's EchoFG line says why there are no interpolated frames, when there are none.
-				if (FgAsked() > 0) {
-					m_strStatsPresent.append(L", hiccups interpolated");
-				} else if (m_iCadenceSlips == CADENCE_SLIPS_OnCut || (m_iCadenceSlips == CADENCE_SLIPS_OnCutOrMade && m_FrameMaker.Failed())) {
-					m_strStatsPresent.append(L", hiccups hidden");
-				} else if (m_iCadenceSlips == CADENCE_SLIPS_OnCutOrMade) {
-					m_strStatsPresent.append(L", hiccups hidden/interpolated");
-				}
 			} else {
 				m_strStatsPresent.append(L"\nFrame sync    : held to its time");
 			}
@@ -5905,7 +6027,7 @@ void CDX11VideoProcessor::UpdateStatsStatic()
 	}
 
 	if (m_srcParams.cformat) {
-		m_strStatsHeader = std::format(L"MPC VR {}, Direct3D 11, Windows {}", _CRT_WIDE(VERSION_STR), GetWindowsVersion());
+		m_strStatsHeader = std::format(L"MPCVR-Plus {} ({}), Direct3D 11, Windows {}", _CRT_WIDE(PLUS_VERSION_STR), _CRT_WIDE(VERSION_STR), GetWindowsVersion());
 
 		UpdateStatsInputFmt();
 
@@ -5920,7 +6042,7 @@ void CDX11VideoProcessor::UpdateStatsStatic()
 				if (m_bHdrPassthrough || m_bVPUseRTXVideoHDR) {
 					m_strStatsHDR.append(L"Passthrough");
 				} else if (m_bHdrLocalToneMapping) {
-					m_strStatsHDR.append(L"Local tone mapping:");
+					m_strStatsHDR.append(L"Tone map:");
 					switch (HdrLocalToneMappingType()) {
 						case 1:
 							m_strStatsHDR.append(L" ACES");
@@ -5949,13 +6071,13 @@ void CDX11VideoProcessor::UpdateStatsStatic()
 					if (m_bHdrLocalMeasureActive) {
 						m_strStatsHDR.append(L", measured");
 					}
-					m_strStatsHDR.append(std::format(L"\n Display Max Nits: {} nits", m_iHdrDisplayMaxNits));
+					m_strStatsHDR.append(std::format(L", display peak {} nits", m_iHdrDisplayMaxNits));
 				}
 				if (m_bVPUseRTXVideoHDR) {
 					m_strStatsHDR.append(L", RTX Video HDR*");
 				}
 				if (m_bHdrLocalToneMapping && m_DoviExtensionMetadata.L1.present) {
-					m_strStatsHDR += std::format(L", {} nits", m_DoviExtensionMetadata.L1.max_pq);
+					m_strStatsHDR += std::format(L", film {} nits", m_DoviExtensionMetadata.L1.max_pq);
 #ifndef NDEBUG
 					if (m_DoviExtensionMetadata.L1.present || m_DoviExtensionMetadata.L2.present) {
 						m_strStatsHDR.append(L"\n Dolby Vision metadata:");
@@ -5980,11 +6102,10 @@ void CDX11VideoProcessor::UpdateStatsStatic()
 #endif
 				} else if (m_lastHdr10.bValid) {
 					if (m_bHdrLocalToneMapping) {
-						m_strStatsHDR += std::format(L"\n HDR10 metadata  : Max Luminance: {}", m_lastHdr10.hdr10.MaxMasteringLuminance);
+						m_strStatsHDR += std::format(L", film {}", m_lastHdr10.hdr10.MaxMasteringLuminance);
 						if (m_lastHdr10.hdr10.MaxContentLightLevel) {
-							m_strStatsHDR += std::format(L", MaxCLL: {}", m_lastHdr10.hdr10.MaxContentLightLevel);
+							m_strStatsHDR += std::format(L" (MaxCLL {})", m_lastHdr10.hdr10.MaxContentLightLevel);
 						}
-						m_strStatsHDR += L" nits";
 					} else {
 						m_strStatsHDR += std::format(L", {} nits", m_lastHdr10.hdr10.MaxMasteringLuminance);
 					}

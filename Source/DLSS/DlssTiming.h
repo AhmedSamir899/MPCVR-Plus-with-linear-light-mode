@@ -58,7 +58,7 @@ private:
 // being done with it, starts the next ones that much earlier, and holds each
 // picture until its time while the GPU finishes it: presentation stays on the
 // reference clock, where it was before DLSS. A picture the GPU has not finished by
-// then counts as late and moves the start earlier. The measure rises at once and
+// then moves the start earlier. The measure rises at once and
 // falls slowly, so one slow picture moves the start forward straight away and a
 // quiet stretch does not pull it back too eagerly.
 
@@ -81,8 +81,6 @@ public:
 	// presentLeadMs is how long before its time the renderer presents a picture
 	// (half a refresh), frameMs the duration of a frame.
 	void AddLatency(double latencyMs, double presentLeadMs, double frameMs);
-	// The GPU was not done with a picture at its present time.
-	void CountLate() { m_late++; }
 
 	// How much earlier than usual processing starts, in 100 ns units.
 	int GetAhead() const { return m_ahead.load(std::memory_order_relaxed); }
@@ -90,13 +88,11 @@ public:
 	// For the statistics.
 	double MeanLatencyMs() const { return m_latency.Mean(); }
 	double MaxLatencyMs() const { return m_latency.Max(); }
-	int LateCount() const { return m_late; }
 
 private:
 	CRollingMs m_latency;
 	double m_aheadMs = 0;
 	std::atomic<int> m_ahead = 0;
-	int m_late = 0;
 };
 
 // CGpuSpan
@@ -150,6 +146,7 @@ public:
 	static constexpr int kWatches = 4;
 	static constexpr int kChanges = 4;
 	static constexpr int kLostIn = 32;       // more than one in so many, and two at least
+	static constexpr int kShortIn = 8;       // and of those short of a made frame, where the times bear it out
 	static constexpr double kShare = 0.85;   // at 0.9, a 4K film lost four pictures in a hundred (README-DLSS5.md, the table by size)
 	static constexpr double kLeadMs = 2.0;   // from the sample arriving to the GPU's first command, which the span does not see
 	static constexpr int kRaise = 10;        // not larger for less than this, which would hardly show
@@ -165,9 +162,10 @@ public:
 	int Percent() const { return m_percent; }
 	bool Settled() const { return m_bSettled; }
 	// A new picture drawn: the latest times known, the whole's and the network's, negative where not;
-	// what else the GPU does in a frame's time; and the pictures lost since the film began. True:
-	// Percent changed, and the network is to be made again.
-	bool Add(double spanMs, double networkMs, double madeMs, unsigned lost);
+	// what else the GPU does in a frame's time; the pictures lost since the film began; and those whose
+	// interval came short of a made frame, the frame generation's, which loses none of the film's until it is
+	// far behind. True: Percent changed, and the network is to be made again.
+	bool Add(double spanMs, double networkMs, double madeMs, unsigned lost, unsigned shortOf = 0);
 
 	static int Fit(double msPerMPixel, double othersMs, double frameMs, UINT w, UINT h);
 	static void Forget();                    // what the process keeps, for the bench
@@ -188,6 +186,7 @@ private:
 	int m_changes = 0;
 	int m_count = 0;                         // pictures in this look
 	unsigned m_lostBefore = 0;
+	unsigned m_shortBefore = 0;
 	std::vector<double> m_span, m_network;   // this look's
 };
 
@@ -210,6 +209,151 @@ private:
 
 	HANDLE m_hTimer = nullptr;
 	bool m_bTried = false;
+};
+
+// What came short of the frames asked of a generator, over the last four stretches of them, each of 60
+// frames and a second at least -- or of 24 in two seconds, where the GPU is too slow for more: too many,
+// and it is left for a cheaper one.
+//
+// A GPU too slow for what is asked of it comes short in every stretch. Something that held it up once
+// -- another program, a driver loading what runs beside the film -- comes short in one, or in the two it
+// falls across, and says nothing of the generator. Counted over all four alone, one wait of 130 ms cost a
+// dozen frames at 120 Hz, and RIFE was left for the whole film though it made 224 of 240 in time
+// (issue 12: TensorRT done loading with the DLAA cleaner running beside it). So three of the four have to
+// be past the limit as well, each by itself. Three in a row that came short of more than half are enough.
+class CShortFrames
+{
+public:
+	static constexpr unsigned kFrames = 60;
+	static constexpr unsigned long long kMs = 1000;
+	static constexpr unsigned kFewFrames = 24;
+	static constexpr unsigned long long kFewMs = 2000;
+	static constexpr int kStretches = 4, kBad = 3;
+
+	void Clear() { *this = CShortFrames(); }
+
+	// So many frames planned, and so many short of them, of which late: their refresh gone before they
+	// could be asked for.
+	void Add(const unsigned planned, const unsigned missed, const unsigned late, const unsigned long long nowMs)
+	{
+		if (!m_now.planned && !m_now.missed) {
+			m_fromMs = nowMs;
+		}
+		m_now.planned += planned;
+		m_now.missed += missed;
+		m_now.late += late;
+		const unsigned long long ms = nowMs - m_fromMs;
+		if ((m_now.planned >= kFrames && ms >= kMs) || (m_now.planned >= kFewFrames && ms >= kFewMs)) {
+			m_last[m_next] = m_now;
+			m_next = (m_next + 1) % kStretches;
+			m_count = m_count < kStretches ? m_count + 1 : kStretches;
+			m_now = {};
+		}
+	}
+
+	// More than of in every in of them, all told and in three stretches of four. Never before the fourth.
+	bool TooMany(const unsigned of, const unsigned in) const
+	{
+		int bad = 0;
+		for (const Count& c : m_last) {
+			bad += (unsigned long long)c.missed * in > (unsigned long long)c.planned * of;
+		}
+		return m_count == kStretches && bad >= kBad && (unsigned long long)Missed() * in > (unsigned long long)Planned() * of;
+	}
+
+	// More than half in each of the last so many stretches.
+	bool Hopeless(const int stretches) const
+	{
+		for (int i = 1; i <= stretches; i++) {
+			const Count& c = m_last[(m_next + kStretches - i) % kStretches];
+			if (i > m_count || c.missed * 2 <= c.planned) {
+				return false;
+			}
+		}
+		return stretches > 0;
+	}
+
+	unsigned Planned() const { return Sum(&Count::planned); }
+	unsigned Missed() const { return Sum(&Count::missed); }
+	unsigned Late() const { return Sum(&Count::late); }
+
+private:
+	struct Count {
+		unsigned planned = 0, missed = 0, late = 0;
+	};
+	unsigned Sum(unsigned Count::* what) const
+	{
+		unsigned n = 0;
+		for (const Count& c : m_last) {
+			n += c.*what;
+		}
+		return n;
+	}
+	Count m_now, m_last[kStretches];
+	int m_next = 0, m_count = 0;
+	unsigned long long m_fromMs = 0;
+};
+
+// The frame generation's way back into step.
+//
+// A picture of the film holds the render thread for about a frame of it, from its sample to the last frame
+// of its interval on its refresh. Once it is behind -- its first pictures, a model being loaded, anything
+// that held it up -- nothing gives it back the time: every interval is asked for late, loses its first
+// frame, and goes on losing it on a GPU that has the time for all of them. An RTX 4060 held to 600 MHz
+// played the same film with the same generator in step on one run, 60 frames a second and a new one on
+// every refresh, and 40 ms behind on another, 44 of them, for as long as it lasted.
+//
+// So where three intervals in a row come short, something is given up for the rest to be in time: the frames
+// that wait late of their refreshes, as many as they are late by, or, those on time, a picture of the film
+// before anything is spent on it, the frames made across the gap taking its place. Three times at most one after
+// the other, one earned back by every twelve intervals in step: where that is not enough the GPU has not the
+// time, and the generator is to be left (Spent, and CShortFrames).
+class CCatchUp
+{
+public:
+	static constexpr int kRun = 3, kTokens = 3, kGood = 12, kWait = 96;
+
+	void Reset() { *this = CCatchUp(); }
+
+	// A picture's interval was presented, short of a frame or not. True: something is to go.
+	bool Picture(const bool bShort)
+	{
+		if (!bShort) {
+			m_run = 0;
+			if (++m_good >= kGood) {
+				m_good = 0;
+				m_tokens = m_tokens < kTokens ? m_tokens + 1 : kTokens;
+				m_bSpent = false;
+				m_wait = 0;
+			}
+			return false;
+		}
+		m_good = 0;
+		if (m_wait > 0) {
+			m_wait--;
+			return false;
+		}
+		if (++m_run < kRun) {
+			return false;
+		}
+		if (m_tokens == 0) {
+			m_bSpent = true;
+			m_tokens = 1;   // tried once more, later
+			m_wait = kWait;
+			m_run = 0;
+			return false;
+		}
+		m_tokens--;
+		m_run = kRun - 1;   // still short at the next one: another at once
+		return true;
+	}
+
+	// Leaving pictures out has not brought it back.
+	bool Spent() const { return m_bSpent; }
+
+private:
+	int m_run = 0, m_good = 0, m_tokens = kTokens, m_wait = 0;
+	bool m_bSpent = false;
 };
 
 // CPresentSchedule
@@ -396,6 +540,14 @@ public:
 	// 50, 24 at 120) is a few parts in a million from it, its clock's and the screen's drift: a
 	// slip an hour or so, which the renderer need not copy and measure every picture for.
 	static constexpr double kSlipsOften = 0.0004;
+	// And only once the film has been in such a cadence for so many pictures in a row. How long one
+	// lasts is measured on stamps rounded to the millisecond, and off by a thousandth over the first
+	// ones: a 24 fps film on a 60Hz screen read as a 23.976 one now and then in its first second and a
+	// half, never on more than two pictures running, and the renderer made all that an interpolated
+	// frame takes, for a film that never needs one, and held it to the end. As many without, and more,
+	// say that it is over.
+	static constexpr int kSlipsSure = 24;
+	static constexpr int kSlipsGone = 240;
 
 	struct Plan {
 		bool bValid = false;       // a refresh was chosen; otherwise present as before
@@ -426,7 +578,7 @@ public:
 		long long tickStamp = 0;   // and when its stamp is
 	};
 
-	void Reset();   // another swap chain or another display mode
+	void Reset();   // another swap chain or another display mode; the counts go on
 	void Flush();   // the film goes on from somewhere else
 	// The pictures still on their way are not counted late for never having been seen: what comes
 	// next, or when DXGI is asked, does not tell the two apart.
@@ -452,6 +604,11 @@ public:
 	// takes from its sample to being ready to present. The plan's tickDue is the
 	// picture's time as the schedule went by it (kDueGain).
 	Plan Choose(long long tickNow, long long tickStamp, double frameMs, double drawMs);
+
+	// Whether Choose would leave out a picture due then, were it drawn in no time at all: too far behind its
+	// time, or its refresh taken by the one before. Asked before anything is spent on it, where the GPU is
+	// still at the one before.
+	bool Gone(long long tickNow, long long tickStamp, double frameMs) const;
 	// Whether a scene cut was found on the picture, once known and before its Present:
 	// takes the slip the plan left to a cut (bSlipIfCut, bDropIfCut).
 	void ApplyCut(Plan& plan, bool bCut);
@@ -502,7 +659,8 @@ public:
 	// as the film plays: they follow one another, and no step is left to call them later. Seen so
 	// for kFgOff frames in a row, as many are left out, or the next held that much longer. Should
 	// they be off again soon, a GPU that cannot do them or a film whose start is not over, twice
-	// as many before the next correction, up to kFgOffMost, until kFgOnTime in a row were right.
+	// as many before the next correction, up to kFgOffMost, until kFgOnTime in a row were right; at once where
+	// the lateness costs every picture a frame (FramesBehind), and by the frames left out for it in any case.
 	// It keeps being tried: late, the render thread waits in Present for the frames before to go,
 	// and has that much less time for the picture that made them late. 2 and 3 refreshes late was
 	// as stable as on time, at 120 Hz, for the GPU that kept up once it was put right.
@@ -554,20 +712,25 @@ public:
 	// 0 when frame generation has nothing to do here (off, not settled, a film at the
 	// screen's rate or faster, a refresh time DXGI has not given): Choose then, for this
 	// picture. A frame whose refresh can no longer be had is left out, and one for frames that are
-	// shown off their refreshes (FramesLate).
-	int ChooseFrames(long long tickNow, long long tickStamp, double frameMs, Plan* out, int max);
+	// shown off their refreshes (FramesLate). tickDrawn: when the GPU is reckoned to be done with this
+	// picture, drawn or being drawn; no frame of its interval is presented before. 0, not known.
+	int ChooseFrames(long long tickNow, long long tickStamp, double frameMs, Plan* out, int max, long long tickDrawn = 0);
 	double FrameDelayMs() const;   // that delay; 0 until it is set
-	unsigned FrameSlips() const { return m_fgSlips; }   // hiccups interpolated, a notch each
+	// The pictures come short of a frame one after the other (CCatchUp). Where the frames are shown late of
+	// their refreshes, that is why, and the next interval puts them right: true. False, they are on time, and
+	// it is the film that is behind.
+	bool FramesBehind() { m_bFgOffNow = m_fgOffBy > 0; return m_bFgOffNow; }
+	unsigned FrameSlips() const { return m_counts.fgSlips; }   // hiccups interpolated, a notch each
 	// The film and the screen fit closely enough for hiccups to be owed, and often enough to be
 	// seen (kSlipsOften): what the statistics say of them.
 	bool FrameSlipsOwed() const { return m_bFgSlipsOwed; }
-	unsigned FramesMade() const { return m_fgMade; }    // shown, made between two
-	unsigned FramesLate() const { return m_fgLate; }    // left out: their refresh passed, or to be on it again
+	unsigned FramesMade() const { return m_counts.fgMade; }    // shown, made between two
+	unsigned FramesLate() const { return m_counts.fgLate; }    // left out: their refresh passed, or to be on it again
 	// A frame planned as made was shown as the drawn picture nearest it instead: a cut lies there,
 	// or there was no time to make it.
-	void FrameNotMade(bool bCut) { if (m_sinceFlush >= kSettling) (bCut ? m_fgAtCut : m_fgNotMade)++; }
-	unsigned FramesNotMade() const { return m_fgNotMade; }
-	unsigned FramesAtCut() const { return m_fgAtCut; }
+	void FrameNotMade(bool bCut) { if (m_sinceFlush >= kSettling) (bCut ? m_counts.fgAtCut : m_counts.fgNotMade)++; }
+	unsigned FramesNotMade() const { return m_counts.fgNotMade; }
+	unsigned FramesAtCut() const { return m_counts.fgAtCut; }
 	// The last moment the GPU can finish a picture planned for plan.refresh and still have
 	// it shown there, less the guard: that refresh, where the picture is flipped to the
 	// screen itself (depth 0), and the refresh before where the desktop composes it (depth 1,
@@ -590,25 +753,32 @@ public:
 	// part above a whole number of hertz. 0 for a mode of a whole number, or none known.
 	double StuckSpacing() const;
 
+	// All of the counts from nothing: the film starts, or starts again from a pause or another place.
+	// The count of the pictures received has always started over there, and 11 hiccups were said of 85
+	// pictures. Another swap chain or display mode is no such moment, and changes none of them.
+	void ClearCounts() { m_counts = Counts(); }
 	// For the statistics. What happened while the film played: the pictures it loses
 	// in the first moments after a start or a seek are not counted.
 	int Depth() const { return m_depth; }
-	unsigned RepeatedCount() const { return m_repeated; }
-	unsigned DroppedCount() const { return m_dropped; }
-	unsigned LateCount() const { return m_late; }      // shown later than the refresh chosen
+	unsigned RepeatedCount() const { return m_counts.repeated; }
+	unsigned DroppedCount() const { return m_counts.dropped; }
+	unsigned LateCount() const { return m_counts.late; }      // shown later than the refresh chosen
 	// Cadence slips (SetCadenceSlips): taken on a cut, forced for want of one, and of those
 	// forced, how many showed a made picture on the refresh they added, and how many had one
-	// made that came too late to be shown. Counted here, so that they start again with the
-	// rest at a Reset.
-	unsigned SlipsOnCut() const { return m_slipsOnCut; }
-	unsigned SlipsForced() const { return m_slipsForced; }
-	unsigned MadeShown() const { return m_madeShown; }
-	unsigned MadeLateCount() const { return m_madeLate; }
+	// made that came too late to be shown.
+	unsigned SlipsOnCut() const { return m_counts.slipsOnCut; }
+	unsigned SlipsForced() const { return m_counts.slipsForced; }
+	unsigned MadeShown() const { return m_counts.madeShown; }
+	unsigned MadeLateCount() const { return m_counts.madeLate; }
 	// The step is being kept past the nearest refresh, waiting for a cut.
 	bool SlipWaiting() const { return m_bSlipWaiting; }
-	// The last picture was in a cadence whose slips are placed and come often enough to be
-	// watched for (kSlipsOften): what the renderer copies pictures out and looks for cuts for.
+	// The film is in a cadence whose slips are placed and come often enough to be watched for
+	// (kSlipsOften, kSlipsSure): what the renderer copies pictures out and looks for cuts for.
 	bool SlipsPlaced() const { return m_bSlipCadence; }
+	// How long drawing a picture and making the one before it may take together, at most, for the made
+	// one to be there for its refresh: from the Present of the picture before the slip, a 3 made a 4
+	// where the cadence has one (SetMadeMs). 0, not known.
+	double MadeRoomMs(double frameMs) const;
 	bool ShownKnown() const { return m_bShownKnown; }
 	double ShownOffsetMs() const { return m_shownOffsetMs; } // the last one DXGI reported: its refresh, less its time
 	double PeriodMs() const;
@@ -679,11 +849,8 @@ private:
 	double m_madeMs = 0.0;         // SetMadeMs
 	bool m_bSlipWaiting = false;
 	bool m_bSlipCadence = false;
+	int m_slipRun = 0;             // pictures in a row that say otherwise (kSlipsSure, kSlipsGone)
 	bool m_bSlipNext = false;      // the last picture opened a shot on a 3: this one takes the slip
-	unsigned m_slipsOnCut = 0;
-	unsigned m_slipsForced = 0;
-	unsigned m_madeShown = 0;
-	unsigned m_madeLate = 0;
 
 	// Frame generation (SetFrameGeneration, ChooseFrames).
 	int m_fgEvery = 0;             // the refreshes a frame is held, 1 where they are not even (m_bFgUneven)
@@ -710,11 +877,11 @@ private:
 	unsigned m_fgOffSeen = 0;
 	unsigned m_fgOffFirst = 0, m_fgOffLast = 0;
 	int m_fgOffNeeded = kFgOff;
+	bool m_bFgOffNow = false;                 // put right at the next interval, however few were seen off (FramesBehind)
 	bool m_bFgOnTime = false;
 	unsigned m_fgOnTimeFirst = 0;
 	unsigned m_fgSeenFrom = 0;
 	unsigned m_lastPresentId = 0;
-	unsigned m_fgMade = 0, m_fgLate = 0, m_fgNotMade = 0, m_fgAtCut = 0, m_fgSlips = 0;
 	int m_fgWaits = 0;             // Presents of frames that waited, of the last ones, while all was on time
 	bool m_bFgDepthLowered = false;// the depth was taken down for that (Presented)
 
@@ -725,9 +892,12 @@ private:
 	int m_sinceFlush = 0;          // how many, up to kSettling
 	int m_dropRun = 0;             // pictures left out since the last one presented
 
-	unsigned m_repeated = 0;
-	unsigned m_dropped = 0;
-	unsigned m_late = 0;
+	// What the statistics count, all of it from the same moment (ClearCounts).
+	struct Counts {
+		unsigned repeated = 0, dropped = 0, late = 0;
+		unsigned slipsOnCut = 0, slipsForced = 0, madeShown = 0, madeLate = 0;
+		unsigned fgMade = 0, fgLate = 0, fgNotMade = 0, fgAtCut = 0, fgSlips = 0;
+	} m_counts;
 	bool m_bShownKnown = false;
 	double m_shownOffsetMs = 0;
 };

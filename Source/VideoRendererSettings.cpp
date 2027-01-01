@@ -253,9 +253,10 @@ static void ReadSettings(CRegKey& key, Settings_t& sets)
 	}
 	if (Read(OPT_FrameGen)) {
 		sets.iFrameGen = discard<int>((int)dw, FRAMEGEN_Off, FRAMEGEN_Off, FRAMEGEN_COUNT - 1);
-		if (sets.iFrameGen == FRAMEGEN_OccFGRetired) {
-			sets.iFrameGen = FRAMEGEN_EchoFG;   // OccFG's analysis, without its drawing
-		}
+		// What the list no longer offers, by what stands in its place.
+		sets.iFrameGen = sets.iFrameGen == FRAMEGEN_OccFGRetired ? FRAMEGEN_EchoFG   // OccFG's analysis, without its drawing
+			: sets.iFrameGen == FRAMEGEN_OccFGv2Retired ? FRAMEGEN_OccFGv3
+			: sets.iFrameGen == FRAMEGEN_OccRifeRetired ? FRAMEGEN_Occ3Rife : sets.iFrameGen;
 	}
 	// Between the last multiple of the film and the first rate there is nothing to ask for.
 	if (!FrameGenTimes(sets.iFrameGenTarget) && !FrameGenRate(sets.iFrameGenTarget)) {
@@ -479,7 +480,8 @@ void CMpcVideoRenderer::ShipPresetsAgain(unsigned slots)
 // A thread-local WH_KEYBOARD hook on the thread that owns the video window, so
 // it sees only that thread's input -- no system-wide hook. It swallows the one
 // key it is bound to, F12 unless another was chosen, and passes everything else
-// through untouched: the player keeps every other shortcut of its own.
+// through untouched: the player keeps every other shortcut of its own. The presets'
+// keys, the HDR curve's tune key and Ctrl+J, for the statistics, came to it since.
 // ---------------------------------------------------------------------------
 
 // What is held with a key, as PRESETKEY_*.
@@ -495,6 +497,22 @@ static bool SomebodyIsTyping()
 {
 	GUITHREADINFO gui = { sizeof(gui) };
 	return GetGUIThreadInfo(GetCurrentThreadId(), &gui) && gui.hwndCaret;
+}
+
+// Whether the player has Ctrl+J for the statistics itself, and asks the filter for them
+// ("statsEnable"): MPC-HC and MPC-BE, whose user may have given the key to something else. In any
+// other player the filter takes it. A MPC under another name has it taken too, once all the same:
+// the key goes no further than the hook.
+static bool PlayerHasStatsKey()
+{
+	static const bool s_bHas = []() {
+		wchar_t path[MAX_PATH] = {};
+		GetModuleFileNameW(nullptr, path, MAX_PATH - 1);
+		const wchar_t* slash = wcsrchr(path, L'\\');
+		const wchar_t* name = slash ? slash + 1 : path;
+		return !_wcsnicmp(name, L"mpc-hc", 6) || !_wcsnicmp(name, L"mpc-be", 6);
+	}();
+	return s_bHas;
 }
 
 // The key going down, and neither its repeats nor its release: those are swallowed with it.
@@ -537,6 +555,15 @@ LRESULT CALLBACK CMpcVideoRenderer::ToggleKeyProc(int code, WPARAM wParam, LPARA
 		if (tuneKey && vk == (tuneKey & 0xFF) && !SomebodyIsTyping() && (vk | HeldKeys()) == tuneKey) {
 			if (JustPressed(lParam)) {
 				pThis->StartHdrTune(1);
+			}
+			return 1;
+		}
+
+		// The statistics, as MPC-HC has them, for a player that knows nothing of them. After the keys
+		// above, which are somebody's choice.
+		if (vk == 'J' && !PlayerHasStatsKey() && HeldKeys() == PRESETKEY_Ctrl && !SomebodyIsTyping()) {
+			if (JustPressed(lParam)) {
+				pThis->Flt_SetBool("statsEnable", !pThis->m_Sets.bShowStats);
 			}
 			return 1;
 		}
@@ -675,7 +702,7 @@ STDMETHODIMP CMpcVideoRenderer::SetPresetInfo(int slot, LPCWSTR name, int vk)
 
 void CMpcVideoRenderer::InstallToggleKeyHook()
 {
-	bool bAnyKey = m_Sets.iDlssNRToggleKey != 0 || m_Sets.iHdrCurveTuneKey != 0;
+	bool bAnyKey = m_Sets.iDlssNRToggleKey != 0 || m_Sets.iHdrCurveTuneKey != 0 || !PlayerHasStatsKey();
 	for (const int vk : m_presetKeys) {
 		bAnyKey = bAnyKey || vk != 0;
 	}
